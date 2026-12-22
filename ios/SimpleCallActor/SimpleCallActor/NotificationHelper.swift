@@ -631,7 +631,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     ) {
         stopRingtone()
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
         try? session.setActive(true)
 
         let chosenName = soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) ?? "trrn_ring.wav"
@@ -680,7 +680,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     ) {
         stopPreview()
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
         try? session.setActive(true)
 
         onPreviewFinished = onFinished
@@ -705,13 +705,14 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         previewPlayer = nil
         onPreviewFinished?()
         onPreviewFinished = nil
+        BackgroundKeepAlive.shared.ensureRunningIfEnabled()
     }
 
     func previewSmsTone(preset: SmsTonePreset) {
         guard preset != .silent else { return }
         stopPreview()
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
         try? session.setActive(true)
 
         if preset == .systemDefault {
@@ -752,6 +753,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
             DispatchQueue.main.async { [weak self] in
                 self?.onPreviewFinished?()
                 self?.onPreviewFinished = nil
+                BackgroundKeepAlive.shared.ensureRunningIfEnabled()
             }
         }
     }

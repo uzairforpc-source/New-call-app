@@ -215,13 +215,21 @@ class SmartNetworkManager(
                     }
                 }
 
-                val disconnectedForMs = now - disconnectedSinceMs
-                val waitThresholdMs = if (currentSsid.isNullOrBlank()) NO_WIFI_HOTSPOT_DELAY_MS else ON_WIFI_HOTSPOT_DELAY_MS
+                // Stay on the active Wi-Fi network! Never kick Android off Wi-Fi or start Hotspot
+                // while both phones are supposed to share Wi-Fi — only auto-enable Hotspot when
+                // Android has NO Wi-Fi connection at all.
+                if (!currentSsid.isNullOrBlank()) {
+                    updateStatus("On Wi-Fi ($currentSsid) — waiting for iPhone")
+                    delay(6_000L)
+                    continue
+                }
 
-                // In cooldown after a 5-min Hotspot timeout — stay on Wi-Fi without thrashing
+                val disconnectedForMs = now - disconnectedSinceMs
+                val waitThresholdMs = NO_WIFI_HOTSPOT_DELAY_MS
+
+                // In cooldown after a 5-min Hotspot timeout — stay in Wi-Fi standby without thrashing
                 if (now < hotspotCooldownUntilMs) {
-                    val label = if (!currentSsid.isNullOrBlank()) "On Wi-Fi ($currentSsid)" else "Wi-Fi standby"
-                    updateStatus("$label — waiting for iPhone")
+                    updateStatus("Wi-Fi standby — waiting for iPhone")
                     delay(8_000L)
                     continue
                 }
@@ -229,8 +237,7 @@ class SmartNetworkManager(
                 // If still waiting briefly before starting Hotspot, show clear status
                 if (disconnectedForMs < waitThresholdMs) {
                     val remain = ((waitThresholdMs - disconnectedForMs) / 1000L).coerceAtLeast(1L)
-                    val label = if (!currentSsid.isNullOrBlank()) "On Wi-Fi ($currentSsid)" else "No Wi-Fi"
-                    updateStatus("$label — checking for iPhone (${remain}s)")
+                    updateStatus("No Wi-Fi — checking for iPhone (${remain}s)")
                     delay(5_000L)
                     continue
                 }
@@ -241,21 +248,16 @@ class SmartNetworkManager(
                     continue
                 }
 
-                // iPhone not found on same Wi-Fi (or no Wi-Fi) — turn Hotspot ON automatically
+                // No Wi-Fi connected — turn Hotspot ON automatically
                 if (now - lastHotspotSwitchMs > 20_000L && !isActorConnected()) {
                     val hsSsid = prefs.getHotspotSsid()
                     val hsPass = prefs.getHotspotPassword()
-                    val reason = if (!currentSsid.isNullOrBlank()) {
-                        "iPhone not found on Wi-Fi ($currentSsid)"
-                    } else {
-                        "Wi-Fi not found"
-                    }
-                    onLog("$reason — turning Hotspot ON ($hsSsid)...")
+                    onLog("Wi-Fi not found — turning Hotspot ON ($hsSsid)...")
                     updateStatus("Starting Hotspot ($hsSsid)...")
                     val ok = enableHotspotViaRoot(
                         ssid = hsSsid,
                         password = hsPass,
-                        allowWifiFallbackOff = !currentSsid.isNullOrBlank()
+                        allowWifiFallbackOff = false
                     )
                     val finishedAt = System.currentTimeMillis()
                     lastHotspotSwitchMs = finishedAt

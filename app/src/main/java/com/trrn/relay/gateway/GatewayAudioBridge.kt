@@ -116,6 +116,7 @@ class GatewayAudioBridge(
     @SuppressLint("MissingPermission")
     fun startBridge(
         scope: CoroutineScope,
+        preferDownlinkFirst: Boolean = false,
         onCapturedPcmFrame: (ByteArray) -> Unit
     ): AudioCapabilityReport {
         stopBridge()
@@ -208,10 +209,17 @@ class GatewayAudioBridge(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 4)
 
-        val candidateSources = listOf(
-            MediaRecorder.AudioSource.VOICE_CALL,
-            MediaRecorder.AudioSource.VOICE_DOWNLINK
-        )
+        val candidateSources = if (preferDownlinkFirst) {
+            listOf(
+                MediaRecorder.AudioSource.VOICE_DOWNLINK,
+                MediaRecorder.AudioSource.VOICE_CALL
+            )
+        } else {
+            listOf(
+                MediaRecorder.AudioSource.VOICE_CALL,
+                MediaRecorder.AudioSource.VOICE_DOWNLINK
+            )
+        }
 
         var initializedRecord: AudioRecord? = null
         for (source in candidateSources) {

@@ -137,75 +137,18 @@ fun GatewayDashboardScreen(
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, Color(0xFFE2E8F0))
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Call Audio & Virtual 3.5mm Plug", fontWeight = FontWeight.SemiBold)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Mute Actual Phone Speaker & Mic", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                Text(
-                                    "Zeroes earpiece/speaker volume and mutes both physical speaker and physical mic mixers while keeping the cellular uplink open for your iPhone mic.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF475569)
-                                )
-                            }
-                            Switch(
-                                checked = state.muteActualHardware,
-                                onCheckedChange = onToggleMuteHardware
-                            )
-                        }
-                        HorizontalDivider(color = Color(0xFFF1F5F9))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Legacy OS Mic Mute (Fallback Only)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                Text(
-                                    "Leave OFF recommended: Android mic hardware mixers are already muted automatically while keeping your iPhone voice flowing. On MediaTek/Qualcomm, turning this ON also silences your iPhone mic.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (state.muteAndroidMicDuringRelay) Color(0xFFB45309) else Color(0xFF475569)
-                                )
-                            }
-                            Switch(
-                                checked = state.muteAndroidMicDuringRelay,
-                                onCheckedChange = onToggleMuteAndroidMic
-                            )
-                        }
-                        HorizontalDivider(color = Color(0xFFF1F5F9))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Simulate 3.5mm Wired Headset (with mic)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                Text(
-                                    "Routes both call speaker and mic onto a silent virtual wired headset during calls and unplugs automatically when calls end.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF475569)
-                                )
-                            }
-                            Switch(
-                                checked = state.virtualHeadphoneEnabled,
-                                onCheckedChange = onToggleVirtualHeadphone
-                            )
-                        }
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Silent SIM Bridge", fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "Audio route: ${state.audioRouteNote}",
+                            "This phone automatically stays quiet during calls and messages. Its speaker, earpiece, and microphone stay off while your iPhone handles all call voice.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF475569)
+                        )
+                        Text(
+                            text = "Status: Active automatically",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF0F766E)
                         )
-                        OutlinedButton(
-                            onClick = onCopyAudioDiagnostics,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Copy Audio Mixer Diagnostics")
-                        }
                     }
                 }
 

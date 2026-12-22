@@ -1721,7 +1721,7 @@ final class ActorClient: ObservableObject {
                 index += batchSize
                 for ip in slice {
                     group.addTask {
-                        let reachable = await Self.tcpProbe(ip: ip, port: ActorConstants.wsPort, timeoutMs: 220)
+                        let reachable = await Self.tcpProbe(ip: ip, port: ActorConstants.wsPort, timeoutMs: 500)
                         return reachable ? ip : nil
                     }
                 }
@@ -1835,10 +1835,10 @@ final class ActorClient: ObservableObject {
         // Start receive loop before sending AUTH so replies are never missed
         receiveLoop(task: task, hostAddress: cleanAddr)
 
-        // 9.0s handshake watchdog so slower Hotspot / Wi-Fi power-save wakeups finish cleanly
+        // 12.0s handshake watchdog so Wi-Fi power-save wakeups finish cleanly without false disconnects
         connectWatchdogTask?.cancel()
         connectWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 9_000_000_000)
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.webSocketTask === task, !(self.connectionState == .connected && self.isSocketAlive) else { return }
@@ -2250,6 +2250,7 @@ final class ActorClient: ObservableObject {
             }
             let udpPort = UInt16(env.udpPort ?? Int(ActorConstants.udpPort))
             startAudioBridgeIfNeeded(udpPort: udpPort, forceRestart: false)
+            audioBridge?.ensureEngineRunning(speakerOn: speakerOn)
 
         case "AUDIO_STOP":
             audioBridge?.stop()
@@ -2599,6 +2600,11 @@ final class ActorClient: ObservableObject {
             )
         }
         startAudioBridgeIfNeeded(udpPort: ActorConstants.udpPort, forceRestart: false)
+        // Re-verify engine right after CallKit finishes activating audio so early ringback is audible
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, self.callState == .dialing || self.callState == .active else { return }
+            self.audioBridge?.ensureEngineRunning(speakerOn: self.speakerOn)
+        }
 
         sendEnvelope(
             SignalingEnvelope(
@@ -2814,6 +2820,9 @@ final class ActorClient: ObservableObject {
         }
         sendEnvelope(SignalingEnvelope(type: "ANSWER", deviceId: deviceId, requestId: activeRequestId))
         callState = .active
+        startAudioBridgeIfNeeded(udpPort: ActorConstants.udpPort, forceRestart: false)
+        audioBridge?.ensureEngineRunning(speakerOn: speakerOn)
+        audioBridge?.setMuted(muted)
         startCallTimer()
     }
 
@@ -3789,21 +3798,34 @@ final class IosUdpAudioBridge {
                 self.engine.prepare()
                 try? self.engine.start()
             }
-            // Double-check route 150ms later in case CallKit / CoreAudio deferred port arbitration
-            self.audioQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                guard let self else { return }
-                self.stateLock.lock()
-                let desired = self.isSpeakerOn
-                let stillActive = self.running
-                self.stateLock.unlock()
-                guard stillActive else { return }
-                let session = AVAudioSession.sharedInstance()
-                let onSpeaker = session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
-                if desired != onSpeaker {
+            // Verify the route at 150ms and 450ms in case CallKit / CoreAudio deferred port arbitration
+            for delaySec in [0.15, 0.45] {
+                self.audioQueue.asyncAfter(deadline: .now() + delaySec) { [weak self] in
+                    guard let self else { return }
                     self.stateLock.lock()
-                    self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
+                    let desired = self.isSpeakerOn
+                    let stillActive = self.running
                     self.stateLock.unlock()
-                    try? session.overrideOutputAudioPort(desired ? .speaker : .none)
+                    guard stillActive else { return }
+                    let session = AVAudioSession.sharedInstance()
+                    let onSpeaker = session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+                    if desired != onSpeaker {
+                        self.stateLock.lock()
+                        self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
+                        self.stateLock.unlock()
+                        if desired {
+                            // Fallback to .default mode with .defaultToSpeaker if .voiceChat resisted speakerphone
+                            try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .defaultToSpeaker])
+                            try? session.setActive(true)
+                            try? session.overrideOutputAudioPort(.speaker)
+                        } else {
+                            try? session.overrideOutputAudioPort(.none)
+                        }
+                        if !self.engine.isRunning {
+                            self.engine.prepare()
+                            try? self.engine.start()
+                        }
+                    }
                 }
             }
         }
@@ -4211,12 +4233,13 @@ final class IosUdpAudioBridge {
         let aec = isAecEnabled
         self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
         stateLock.unlock()
-        // Use .videoChat with .defaultToSpeaker for loudspeaker (Apple's tuned speakerphone AEC mode)
-        // and .voiceChat without .defaultToSpeaker for the internal earpiece.
-        let mode: AVAudioSession.Mode = aec ? (speakerOn ? .videoChat : .voiceChat) : .default
+        // Keep .voiceChat mode consistent for both earpiece and speakerphone so CallKit does not
+        // tear down and silence the audio graph during mid-call mode switches.
+        // Avoid .allowBluetoothA2DP in bidirectional voice mode so overrideOutputAudioPort(.speaker) sticks.
+        let mode: AVAudioSession.Mode = aec ? .voiceChat : .default
         let options: AVAudioSession.CategoryOptions = speakerOn
-            ? [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
-            : [.allowBluetooth, .allowBluetoothA2DP]
+            ? [.allowBluetooth, .defaultToSpeaker]
+            : [.allowBluetooth]
         do {
             try session.setCategory(.playAndRecord, mode: mode, options: options)
         } catch {
@@ -4230,7 +4253,7 @@ final class IosUdpAudioBridge {
             try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
         } catch {
             if speakerOn {
-                try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+                try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .defaultToSpeaker])
                 try? session.setActive(true)
                 try? session.overrideOutputAudioPort(.speaker)
             }

@@ -2041,23 +2041,23 @@ struct IosSettingsView: View {
                         .foregroundColor(.secondary)
                 }
 
-                Section(header: Text("Lock Screen & Call Audio"), footer: Text("CallKit shows the native full-screen iPhone call screen with your default ringtone even while locked. Keep Connection Awake keeps the local Wi-Fi link active while locked (pauses during calls and mixes silently with media). If the iPhone is unreachable for 2 seconds, your Actual Android phone rings normally.")) {
-                    Toggle("Native iPhone Call Screen (CallKit)", isOn: Binding(
+                Section(header: Text("Calls & Lock Screen"), footer: Text("Shows the normal iPhone call screen even when locked, and keeps both phones connected over Wi-Fi while the screen is off.")) {
+                    Toggle("Full-Screen Incoming Call", isOn: Binding(
                         get: { client.callKitEnabled },
                         set: { client.toggleCallKit($0) }
                     ))
-                    Toggle("Keep Connection Awake While Locked", isOn: Binding(
+                    Toggle("Stay Connected When Locked", isOn: Binding(
                         get: { client.keepAliveWhileLocked },
                         set: { client.toggleKeepAliveWhileLocked($0) }
                     ))
-                    Button("Enable Notifications (Messages & Calls)") {
+                    Button("Allow Notifications (Calls & Messages)") {
                         client.requestNotificationPermission()
                     }
-                    Toggle("Reduce Voice Echo", isOn: Binding(
+                    Toggle("Reduce Echo", isOn: Binding(
                         get: { client.aecEnabled },
                         set: { client.toggleAec($0) }
                     ))
-                    Toggle("Call Vibrations (Haptics)", isOn: Binding(
+                    Toggle("Button & Call Vibrations", isOn: Binding(
                         get: { client.callHapticsEnabled },
                         set: { client.toggleCallHaptics($0) }
                     ))
@@ -2244,12 +2244,10 @@ struct IosSettingsView: View {
                     }
                 }
 
-                Section("About & Security") {
+                Section("About") {
                     LabeledContent("App Name", value: "Phone")
                     LabeledContent("Version", value: "2.0.3")
-                    LabeledContent("Voice Codec", value: client.activeAudioCodec == "adpcm" ? "IMA ADPCM (4:1 Compressed)" : "PCM 16 kHz")
-                    LabeledContent("Security", value: client.securityHardened ? "AES-GCM + Replay & PIN Guard" : "Standard")
-                    LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
+                    LabeledContent("Android Bridge", value: client.discoveredHostIp ?? "Searching...")
                 }
             }
             .navigationTitle("Settings")

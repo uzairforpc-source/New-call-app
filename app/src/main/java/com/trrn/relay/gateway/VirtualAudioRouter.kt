@@ -183,7 +183,7 @@ class VirtualAudioRouter(
         )
         activeRescanJob?.cancel()
         activeRescanJob = scope.launch(Dispatchers.IO) {
-            for (waitMs in longArrayOf(100L, 200L, 300L, 600L)) {
+            for (waitMs in longArrayOf(50L, 150L, 300L, 600L, 1200L)) {
                 delay(waitMs)
                 if (!engaged.get()) break
                 audioManager?.let {
@@ -366,9 +366,9 @@ class VirtualAudioRouter(
                     )
                 }
                 ticks++
-                // Re-scan every ~2s during active calls to catch SmartPA / earpiece / mic controls
-                // that the HAL powers on late (e.g., when the remote party picks up or on call waiting).
-                val shouldFullRescan = mixerScanPending.compareAndSet(true, false) || (ticks % 8 == 0)
+                // Re-scan every ~1s during calls to catch SmartPA / earpiece / amp controls
+                // that MediaTek XOS powers on late (ringback, early media, answer, call waiting).
+                val shouldFullRescan = mixerScanPending.compareAndSet(true, false) || (ticks % 4 == 0)
                 if (shouldFullRescan) {
                     rescanMixerSync(currentSilenceIncomingRing)
                 } else if (volumeJumped || ticks % 2 == 0) {
@@ -1134,23 +1134,34 @@ class VirtualAudioRouter(
         if (n.isEmpty()) return false
 
         // Hard deny-list (protects VOICE_CALL capture, TX uplink, DSP & core call routing graph)
-        val blockedTokens = listOf(
+        val coreCaptureOrUplinkBlocked = listOf(
             "tx", "adc", "dec", "mic", "dmic", "amic", "uplink", "_ul", "ul_", "ul ",
             "record", "incall_rec", "voc_rec", "audio_rec", "voice_rec", "call_rec",
             "pcm_rec", "ul_rec", "rec_vol", "rec_gain", "rec_switch", "rec_mute",
-            "capture", "modem", "afe", "q6", "mmode", "slim", "mi2s", "tdm", "i2s",
-            "pcm", "bgs", "speech_", "md_", "dsp", "multimedia", "loopback", "voip",
-            "voice_call", "voc", "routing", "in_call", "incall", "vi_", "iv_",
-            "anc", "ecns", "sidetone"
+            "capture", "modem", "afe", "q6", "mmode", "slim",
+            "bgs", "speech_", "md_", "dsp", "multimedia", "loopback", "voip",
+            "routing", "vi_", "iv_", "anc", "ecns", "sidetone"
         )
-        if (blockedTokens.any { n.contains(it) }) return false
+        if (coreCaptureOrUplinkBlocked.any { n.contains(it) }) return false
+
+        // Explicit physical speaker/SmartPA amp switches are safe even if tagged with i2s/tdm/voice
+        val explicitAmpOverride = listOf(
+            "smartpa", "smart_pa", "aw_dev", "aw_pa", "aw_spk", "aw88", "aw87", "awinic",
+            "fs16", "fs18", "sia81", "ext_speaker_amp", "ext_spk_amp", "speaker_amp",
+            "spk_amp", "audio_amp_l", "audio_amp_r", "voice_amp", "rcv_amp", "ear_amp",
+            "headset_speaker_amp"
+        )
+        val isExplicitAmp = explicitAmpOverride.any { n.contains(it) }
+
+        val transportBlocked = listOf("mi2s", "tdm", "i2s", "pcm", "voice_call", "voc", "in_call", "incall")
+        if (!isExplicitAmp && transportBlocked.any { n.contains(it) }) return false
 
         // Safe analog output muxes (only altered when ENUM offers Off/Open/Mute/None/Zero!)
         val safeOutputMuxes = listOf(
             "rcv mux", "rcv_mux", "ear mux", "ear_mux", "earpiece mux", "receiver mux",
             "lol mux", "lol_mux", "lor mux", "lor_mux", "hpl mux", "hpl_mux", "hpr mux", "hpr_mux",
             "spk mux", "spk_mux", "spkl mux", "spkr mux", "spkl_mux", "spkr_mux",
-            "headphone mux", "headset mux", "dac in mux"
+            "headphone mux", "headset mux", "dac in mux", "adda_dl_ch1", "adda_dl_ch2", "adda dl ch"
         )
         if (safeOutputMuxes.any { n.contains(it) }) return true
 
@@ -1161,28 +1172,28 @@ class VirtualAudioRouter(
             "ear_s", "ear switch", "ear pa", "ear_pa", "ear amp", "ear_amp", "ear gain",
             "ear mute", "ear_mute", "ear_rdac", "ear_dig", "ear_vol", "ear_dac", "ear_out",
             "ear_en", "ear0", "ear1", "earo", "earpiece", "receiver", "rcv_amp", "rcv switch",
-            "rcv_switch", "rcv pa", "rcv_pa", "rcv gain", "rcv volume", "rcv_vol", "rcv mute",
+            "rcv_switch", "receiver_switch", "earpiece_switch", "rcv pa", "rcv_pa", "rcv gain", "rcv volume", "rcv_vol", "rcv mute",
             "rcv_mute", "rcv_dig", "rcv_dac", "rcv_out", "rcv_en", "rcv_boost", "ext_rec_amp",
             "ext_rcv", "handset", "epout", "vol_ear",
-            "speaker", "spk switch", "spk_switch", "spk pa", "spk_pa", "spk amp", "spk_amp",
+            "speaker", "spk switch", "spk_switch", "ext_spk_switch", "spk pa", "spk_pa", "spk amp", "spk_amp",
             "spk_vol", "spk volume", "spk gain", "spk_gain", "spk mute", "spk_mute", "spk_dig",
-            "spk_out", "spk_dac", "spk_rdac", "spk_pga", "spk_en", "spk_l", "spk_r", "l_spk",
+            "spk_out", "spk_dac", "spk_rdac", "spk_pga", "spk_pga_gain", "spk_en", "spk_l", "spk_r", "l_spk",
             "r_spk", "spk_boost", "spkl", "spkr", "spkrleft", "spkrright", "spkrmono", "ext_speaker",
             "ext_spk", "int_spk", "main speaker", "sub speaker", "bottom speaker", "top speaker",
             "l_speaker", "r_speaker", "top_spk", "bot_spk", "sub_spk", "main_spk", "vol_spk",
-            "smartpa", "smart_pa", "pa enable", "pa_enable", "pa switch", "pa_switch",
+            "smartpa", "smart_pa", "smartpa_switch", "pa enable", "pa_enable", "pa switch", "pa_switch",
             "pa_en", "pa_mute", "pa mute", "pa_gain", "pa_vol", "pa_boost", "pa_l", "pa_r",
             "classd", "tfa", "tfa98", "aw88", "aw87", "fs16", "fs18", "fs18xx", "sia81", "sia81xx",
             "cs35l", "cs40l", "max98", "tas25", "tas27", "rt55", "nau88", "es92",
             "mt635", "mt6357", "mt6358", "mt6359", "mt636", "mt6366", "mt6789",
             "wsa_rx", "wsa rx", "wsa_pa", "aw_dev", "aw_dev_0", "aw_dev_1", "aw_pa", "aw_spk",
-            "aw882", "aw883", "awinic", "audio_amp_l", "audio_amp_r",
-            "speaker_amp", "voice_amp", "ext_speaker_amp", "ext_spk_amp", "audio_speaker_pga",
+            "aw882", "aw883", "awinic", "audio_amp_l", "audio_amp_r", "audio_amp_l_switch", "audio_amp_r_switch",
+            "speaker_amp", "speaker_amp_switch", "voice_amp", "voice_amp_switch", "ext_speaker_amp", "ext_speaker_amp_switch", "ext_spk_amp", "audio_speaker_pga",
             "speaker_pga", "receiver_pga", "handset_pga", "handset_pga_gain", "headset_pga_gain",
             "lol_pga_gain", "hpl_pga_gain", "hpr_pga_gain", "audio_spk", "audio_rcv", "smartpa_",
-            "mtk_spk", "adda_dl_gain", "adda_dl_vol", "adda_dl_mute",
+            "mtk_spk", "adda_dl_gain", "adda_dl_vol", "adda_dl_mute", "audio_dl_gain",
             "hpl_pga", "hpr_pga", "hp_l", "hp_r", "ear_pga", "headset_pgal", "headset_pgar",
-            "lol_pga", "lor_pga", "dl1_vol", "dl2_vol", "dl1_gain", "dl2_gain", "dl_gain",
+            "lol_pga", "lor_pga", "dl1_vol", "dl2_vol", "dl1_gain", "dl2_gain", "dl_gain", "dl1_pga_gain", "dl2_pga_gain",
             "spkout", "audio_amp", "audio_speaker", "audio_earpiece", "amp_switch", "amp switch",
             "amp_en", "amp_gain", "amp gain", "headset_speaker_amp",
             "hphl", "hphr", "hph ", "hph_", "headphone", "headset volume", "headset_pga",

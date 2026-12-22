@@ -80,25 +80,24 @@ class AppPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_GW_HAS_BOUND, bound).apply()
     }
 
-    fun isMuteActualHardwareDuringCall(): Boolean =
-        prefs.getBoolean(KEY_MUTE_ACTUAL_HARDWARE, true)
+    // Built-in silent SIM bridge defaults (Infinix Note 30 4G / Android 14):
+    // always keep this phone's speaker & mic off and avoid legacy OS mic mute so iPhone voice stays clear.
+    fun isMuteActualHardwareDuringCall(): Boolean = true
 
     fun setMuteActualHardwareDuringCall(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_MUTE_ACTUAL_HARDWARE, enabled).apply()
+        prefs.edit().putBoolean(KEY_MUTE_ACTUAL_HARDWARE, true).apply()
     }
 
-    fun isVirtualHeadphoneEnabled(): Boolean =
-        prefs.getBoolean(KEY_VIRTUAL_HEADPHONE, true)
+    fun isVirtualHeadphoneEnabled(): Boolean = true
 
     fun setVirtualHeadphoneEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_VIRTUAL_HEADPHONE, enabled).apply()
+        prefs.edit().putBoolean(KEY_VIRTUAL_HEADPHONE, true).apply()
     }
 
-    fun isMuteAndroidMicDuringRelay(): Boolean =
-        prefs.getBoolean(KEY_MUTE_ANDROID_MIC_RELAY, false)
+    fun isMuteAndroidMicDuringRelay(): Boolean = false
 
     fun setMuteAndroidMicDuringRelay(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_MUTE_ANDROID_MIC_RELAY, enabled).apply()
+        prefs.edit().putBoolean(KEY_MUTE_ANDROID_MIC_RELAY, false).apply()
     }
 
     fun isAutoNetworkRecoveryEnabled(): Boolean =

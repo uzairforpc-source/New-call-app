@@ -214,12 +214,11 @@ final class CallKitManager: NSObject, CXProviderDelegate {
 
     private func configureVoiceAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        let mode: AVAudioSession.Mode = isSpeakerOn ? .videoChat : .voiceChat
         let options: AVAudioSession.CategoryOptions = isSpeakerOn
-            ? [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
-            : [.allowBluetooth, .allowBluetoothA2DP]
+            ? [.allowBluetooth, .defaultToSpeaker]
+            : [.allowBluetooth]
         do {
-            try session.setCategory(.playAndRecord, mode: mode, options: options)
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
         } catch {
             try? session.setCategory(.playAndRecord, mode: .default, options: options)
         }

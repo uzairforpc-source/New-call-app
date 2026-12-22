@@ -15,7 +15,11 @@ jobs:
         run: xcodebuild -version
 
       - name: Install XcodeGen
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen || which xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen || brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Generate Xcode project
         working-directory: ios/SimpleCallActor
@@ -33,14 +37,27 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath build \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE_SPECIFIER="" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO \
+            ENABLE_BITCODE=NO \
             SWIFT_STRICT_CONCURRENCY=minimal 2>&1 | tee /tmp/xcodebuild.log; then
             echo "=== XCODEBUILD ERROR SUMMARY ==="
-            grep -E "error:|BUILD FAILED" /tmp/xcodebuild.log | tail -n 60 || tail -n 80 /tmp/xcodebuild.log
+            grep -nE "error:|fatal error:|BUILD FAILED" /tmp/xcodebuild.log | tail -n 80 || tail -n 120 /tmp/xcodebuild.log
             exit 65
           fi
+
+      - name: Upload Xcode build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-xcodebuild-log
+          path: /tmp/xcodebuild.log
+          if-no-files-found: ignore
 
       - name: Package IPA for SideStore
         working-directory: ios/SimpleCallActor

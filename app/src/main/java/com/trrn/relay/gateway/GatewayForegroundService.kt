@@ -789,7 +789,9 @@ class GatewayForegroundService : Service() {
                     append("cmd appops set $pkg USE_FULL_SCREEN_INTENT allow >/dev/null 2>&1 || true; ")
                     append("settings put global setting.duraspeed.enabled 0 >/dev/null 2>&1 || true; ")
                     append("settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true; ")
-                    append("if command -v iw >/dev/null 2>&1; then iw dev wlan0 set power_save off >/dev/null 2>&1 || true; fi")
+                    append("settings put global cached_apps_freezer disabled >/dev/null 2>&1 || true; ")
+                    append("device_config put activity_manager_native_boot use_freezer false >/dev/null 2>&1 || true; ")
+                    append("if command -v iw >/dev/null 2>&1; then for iface in wlan0 wlan1 ap0; do iw dev \$iface set power_save off >/dev/null 2>&1 || true; done; fi")
                 }
                 RootShell.exec(cmd, timeoutMs = 8_000L)
             }
@@ -1094,13 +1096,13 @@ class GatewayForegroundService : Service() {
         )
     }
 
-    private fun ensureRelayAudioStarted(forceRestart: Boolean = false) {
+    private fun ensureRelayAudioStarted(forceRestart: Boolean = false, preferDownlinkFirst: Boolean = false) {
         if (!forceRestart && audioBridge.isCapturing()) {
             return
         }
         udpTxQueue.clear()
         startUdpTxThread()
-        val report = audioBridge.startBridge(serviceScope) { pcmFrame ->
+        val report = audioBridge.startBridge(serviceScope, preferDownlinkFirst = preferDownlinkFirst) { pcmFrame ->
             if (!udpTxQueue.offer(pcmFrame)) {
                 udpTxQueue.poll()
                 udpTxQueue.offer(pcmFrame)
@@ -1227,9 +1229,35 @@ class GatewayForegroundService : Service() {
                 }
 
                 if (callState == CallState.DIALING) {
-                    engageSilentRelayAudioMode()
-                    // Stream live carrier ringback tone to Actor iPhone once Telecom enters DIALING
+                    // Run fast multi-stage mixer rescan right at DIALING so ringback / early media never leaks on Android
+                    virtualAudioRouter.onCallBecameActive(
+                        scope = serviceScope,
+                        muteHardware = prefs.isMuteActualHardwareDuringCall(),
+                        enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
+                        keepUplinkUnmuted = true,
+                        muteAndroidMic = prefs.isMuteAndroidMicDuringRelay(),
+                        uplinkUsesVoiceStream = audioBridge.isUplinkUsingVoiceStream()
+                    )
+                    _state.value = _state.value.copy(
+                        virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
+                        audioRouteNote = virtualAudioRouter.lastRouteNote
+                    )
+                    // Stream live carrier ringback tone to iPhone as soon as Telecom enters DIALING
                     ensureRelayAudioStarted()
+                    // On MediaTek MT6789, VOICE_CALL often stays silent during early ringback;
+                    // automatically retry with VOICE_DOWNLINK if still silent after ~1.2s / 2.8s.
+                    serviceScope.launch {
+                        for (attempt in 1..2) {
+                            delay(if (attempt == 1) 1200L else 1600L)
+                            if (TelecomStateRegistry.callState.value != CallState.DIALING || !hasCallClientConnected() || androidLocalCallOnly) break
+                            if (audioBridge.hasSilentCaptureWarning() || !audioBridge.isCapturingNonZero()) {
+                                appendLog("Pre-call audio still silent — restarting capture (attempt $attempt, VOICE_DOWNLINK first).")
+                                ensureRelayAudioStarted(forceRestart = true, preferDownlinkFirst = (attempt == 1))
+                            } else {
+                                break
+                            }
+                        }
+                    }
                 } else if (callState == CallState.ACTIVE) {
                     virtualAudioRouter.onCallBecameActive(
                         scope = serviceScope,
@@ -1245,7 +1273,8 @@ class GatewayForegroundService : Service() {
                     )
                     // Force restart if AudioRecord returned only silence during pre-call/dialing
                     ensureRelayAudioStarted(
-                        forceRestart = audioBridge.hasSilentCaptureWarning() || !audioBridge.isCapturing()
+                        forceRestart = audioBridge.hasSilentCaptureWarning() || !audioBridge.isCapturing(),
+                        preferDownlinkFirst = false
                     )
                     audioBridge.refreshUplinkVolume()
                 } else if (callState == CallState.ENDED || callState == CallState.FAILED || callState == CallState.IDLE) {
