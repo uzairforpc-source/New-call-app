@@ -348,7 +348,7 @@ class GatewayAudioBridge(
         }
         if (written > 0) {
             val total = writtenUplinkFrames.incrementAndGet()
-            val shouldCheckRoute = total == 3L || total == 10L || total == 25L || total == 60L || (total > 60L && total % 50L == 0L)
+            val shouldCheckRoute = total == 1L || total == 3L || total == 10L || total == 25L || total == 60L || (total > 60L && total % 50L == 0L)
             if (shouldCheckRoute) {
                 val actualType = runCatching { activeTrack.routedDevice?.type }.getOrNull()
                 if (actualType != null && actualType != AudioDeviceInfo.TYPE_TELEPHONY) {

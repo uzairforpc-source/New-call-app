@@ -7,6 +7,7 @@ struct ActorRootView: View {
     @State private var selectedTab: Int = 2 // Keypad default
     @State private var dialNumber: String = ""
     @State private var pendingSmsAddress: String? = nil
+    @State private var isKeypadExpanded: Bool = true
 
     var body: some View {
         ZStack {
@@ -51,16 +52,25 @@ struct ActorRootView: View {
                         IosKeypadView(
                             client: client,
                             dialNumber: $dialNumber,
+                            isKeypadExpanded: $isKeypadExpanded,
                             onMessage: { number in
                                 pendingSmsAddress = number
                                 selectedTab = 3
                             }
                         )
-                            .tabItem {
-                                Image(systemName: "circle.grid.3x3.fill")
-                                Text("Keypad")
+                        .background(
+                            TabBarReselectObserver(targetIndex: 2) {
+                                CallHaptics.controlTap()
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    isKeypadExpanded.toggle()
+                                }
                             }
-                            .tag(2)
+                        )
+                        .tabItem {
+                            Image(systemName: isKeypadExpanded ? "circle.grid.3x3.fill" : "chevron.up.circle.fill")
+                            Text("Keypad")
+                        }
+                        .tag(2)
 
                         IosMessagesView(client: client, openAddress: $pendingSmsAddress)
                             .tabItem {
@@ -510,6 +520,29 @@ struct IosIncomingCallScreen: View {
 
                 Spacer()
 
+                if client.isRingerSilenced {
+                    Label("Ringtone Silenced", systemImage: "bell.slash.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.9))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.bottom, 18)
+                } else {
+                    Button {
+                        client.silenceIncomingRinger(notifyPeer: true)
+                    } label: {
+                        Label("Silence (or press Volume)", systemImage: "speaker.slash.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 18)
+                }
+
                 HStack(spacing: 72) {
                     VStack(spacing: 10) {
                         Button {
@@ -674,9 +707,8 @@ struct IosPairingScreen: View {
 struct IosKeypadView: View {
     @ObservedObject var client: ActorClient
     @Binding var dialNumber: String
+    @Binding var isKeypadExpanded: Bool
     var onMessage: (String) -> Void = { _ in }
-
-    @State private var isKeypadExpanded: Bool = true
 
     private let rows: [[(String, String)]] = [
         [("1", ""), ("2", "ABC"), ("3", "DEF")],
@@ -866,6 +898,7 @@ struct IosKeypadView: View {
                             ForEach(rows[rowIdx], id: \.0) { digit, letters in
                                 Button {
                                     client.errorBanner = nil
+                                    CallHaptics.controlTap()
                                     dialNumber += digit
                                 } label: {
                                     VStack(spacing: 0) {
@@ -891,18 +924,8 @@ struct IosKeypadView: View {
             }
 
             HStack(spacing: 24) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isKeypadExpanded.toggle()
-                    }
-                } label: {
-                    Image(systemName: isKeypadExpanded ? "chevron.down.circle.fill" : "circle.grid.3x3.fill")
-                        .font(.system(size: 26))
-                        .foregroundColor(Color(.systemGray))
-                        .frame(width: 78, height: 78)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isKeypadExpanded ? "Collapse keypad" : "Expand keypad")
+                Color.clear
+                    .frame(width: 78, height: 78)
 
                 Button {
                     client.placeCall(dialNumber)
@@ -942,6 +965,61 @@ struct IosKeypadView: View {
             return "\(sim.label) · \(sim.carrier)"
         }
         return "SIM \(client.selectedSimSlot + 1)"
+    }
+}
+
+/// Detects re-tapping an already-selected UITabBar item (e.g., Keypad tab toggles shrink/expand)
+/// so no extra collapse button is needed next to the Call button.
+private struct TabBarReselectObserver: UIViewControllerRepresentable {
+    let targetIndex: Int
+    let onReselect: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(targetIndex: targetIndex, onReselect: onReselect)
+    }
+
+    func makeUIViewController(context: Context) -> ObserverVC {
+        let vc = ObserverVC()
+        vc.coordinator = context.coordinator
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: ObserverVC, context: Context) {
+        context.coordinator.targetIndex = targetIndex
+        context.coordinator.onReselect = onReselect
+    }
+
+    final class ObserverVC: UIViewController {
+        weak var coordinator: Coordinator?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            if let tbc = tabBarController, tbc.delegate !== coordinator {
+                coordinator?.previousDelegate = tbc.delegate
+                tbc.delegate = coordinator
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UITabBarControllerDelegate {
+        var targetIndex: Int
+        var onReselect: () -> Void
+        weak var previousDelegate: UITabBarControllerDelegate?
+
+        init(targetIndex: Int, onReselect: @escaping () -> Void) {
+            self.targetIndex = targetIndex
+            self.onReselect = onReselect
+        }
+
+        func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
+            if let idx = tabBarController.viewControllers?.firstIndex(of: viewController),
+               idx == targetIndex,
+               tabBarController.selectedIndex == targetIndex {
+                onReselect()
+                return false
+            }
+            return previousDelegate?.tabBarController?(tabBarController, shouldSelect: viewController) ?? true
+        }
     }
 }
 

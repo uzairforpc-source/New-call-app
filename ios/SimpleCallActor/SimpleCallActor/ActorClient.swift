@@ -103,6 +103,7 @@ final class ActorClient: ObservableObject {
     @Published var waitingNumber: String? = nil
     @Published var waitingRequestId: String? = nil
     @Published var isRecording: Bool = false
+    @Published var isRingerSilenced: Bool = false
     @Published var recordings: [CallRecordingEntry] = []
     @Published var blockedNumbers: [String] = []
     @Published var activeAudioCodec: String = "adpcm"
@@ -391,6 +392,9 @@ final class ActorClient: ObservableObject {
         }
         helper.onOpenRecents = { [weak self] in
             Task { @MainActor in self?.requestedTab = 0 }
+        }
+        helper.onVolumeSilence = { [weak self] in
+            Task { @MainActor in self?.silenceIncomingRinger(notifyPeer: true) }
         }
 
         callKit.onAnswerCall = { [weak self] _ in
@@ -2326,6 +2330,10 @@ final class ActorClient: ObservableObject {
             waitingNumber = env.waitingNumber
             waitingRequestId = env.waitingRequestId
 
+        case "CALL_SILENCED":
+            NotificationHelper.shared.stopRingtone()
+            isRingerSilenced = true
+
         case "RECORDING_STATE":
             if let rec = env.recording { isRecording = rec }
             if let list = env.recordings { recordings = list }
@@ -2784,8 +2792,18 @@ final class ActorClient: ObservableObject {
         ussdSession = nil
     }
 
+    func silenceIncomingRinger(notifyPeer: Bool = true) {
+        guard isIncomingRinging else { return }
+        NotificationHelper.shared.stopRingtone()
+        isRingerSilenced = true
+        if notifyPeer {
+            sendEnvelope(SignalingEnvelope(type: "SILENCE_RINGER", deviceId: deviceId, requestId: activeRequestId))
+        }
+    }
+
     func answerIncomingCall(fromCallKit: Bool = false) {
         guard callState != .active else { return }
+        isRingerSilenced = false
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()
         BackgroundKeepAlive.shared.pauseForCall()
@@ -2801,6 +2819,7 @@ final class ActorClient: ObservableObject {
 
     func rejectIncomingCall(fromCallKit: Bool = false) {
         guard callState != .idle else { return }
+        isRingerSilenced = false
         let reqId = activeRequestId
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()

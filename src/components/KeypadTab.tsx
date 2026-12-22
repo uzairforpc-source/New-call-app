@@ -1,8 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
-  ChevronDown,
   Delete,
-  Grid3X3,
   MessageSquare,
   Phone,
   Search,
@@ -15,6 +13,7 @@ interface KeypadTabProps {
   selectedSimSlot: number;
   onSelectSim: (slotIndex: number) => void;
   contacts: Contact[];
+  isExpanded: boolean;
   onCall: (number: string, simSlot: number) => void;
   onMessage: (number: string) => void;
 }
@@ -39,11 +38,11 @@ export function KeypadTab({
   selectedSimSlot,
   onSelectSim,
   contacts,
+  isExpanded,
   onCall,
   onMessage,
 }: KeypadTabProps) {
   const [digits, setDigits] = useState('');
-  const [isExpanded, setIsExpanded] = useState(true);
 
   const matches = useMemo(() => searchContactsT9(digits, contacts), [digits, contacts]);
   const activeSim = simSlots.find((s) => s.slotIndex === selectedSimSlot) ?? simSlots[0];
@@ -195,26 +194,6 @@ export function KeypadTab({
             </button>
           )}
         </div>
-        {!isExpanded && digits.trim() && (
-          <div className="mt-1.5 flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={handleQuickMessage}
-              className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              Message
-            </button>
-            <button
-              type="button"
-              onClick={handleQuickCall}
-              className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
-            >
-              <Phone className="h-3.5 w-3.5" />
-              Call ({activeSim.label})
-            </button>
-          </div>
-        )}
       </div>
 
       {/* Expandable Number Pad Grid */}
@@ -242,7 +221,7 @@ export function KeypadTab({
         </div>
       )}
 
-      {/* Bottom Action Row: Message | Call | Expand-Collapse Keypad */}
+      {/* Bottom Action Row: Message | Call | Spacer (existing Keypad tab toggles expand/collapse) */}
       <div className="flex items-center justify-center gap-7 px-6 pt-2 pb-3.5">
         <button
           type="button"
@@ -267,15 +246,7 @@ export function KeypadTab({
           <Phone className="h-6 w-6 fill-current" />
         </button>
 
-        <button
-          type="button"
-          onClick={() => setIsExpanded((prev) => !prev)}
-          aria-label={isExpanded ? 'Collapse keypad' : 'Expand keypad'}
-          title={isExpanded ? 'Collapse keypad' : 'Expand keypad'}
-          className="flex h-12 w-12 items-center justify-center rounded-full bg-slate-100 text-slate-700 transition hover:bg-slate-200 cursor-pointer"
-        >
-          {isExpanded ? <ChevronDown className="h-5 w-5" /> : <Grid3X3 className="h-5 w-5" />}
-        </button>
+        <div className="h-12 w-12" aria-hidden="true" />
       </div>
     </div>
   );

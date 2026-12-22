@@ -1,6 +1,8 @@
 package com.trrn.relay
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -8,6 +10,7 @@ import android.content.ServiceConnection
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -25,13 +28,28 @@ import com.trrn.relay.data.AppPreferences
 import com.trrn.relay.gateway.ActualChecklistHelper
 import com.trrn.relay.gateway.GatewayDashboardState
 import com.trrn.relay.gateway.GatewayForegroundService
+import com.trrn.relay.gateway.TelecomStateRegistry
 import com.trrn.relay.protocol.AppRole
+import com.trrn.relay.protocol.CallState
 import com.trrn.relay.terminal.TerminalClient
 import com.trrn.relay.ui.GatewayDashboardScreen
 import com.trrn.relay.ui.RoleSelectionScreen
 import com.trrn.relay.ui.TerminalRootScreen
 
 class MainActivity : ComponentActivity() {
+    @Volatile private var activeGatewayService: GatewayForegroundService? = null
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) &&
+            TelecomStateRegistry.callState.value == CallState.RINGING &&
+            TelecomStateRegistry.callDirection.value == "in"
+        ) {
+            activeGatewayService?.silenceIncomingRinger(notifyPeer = true, source = "volume button")
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = AppPreferences(this)
@@ -107,16 +125,20 @@ class MainActivity : ComponentActivity() {
                             ContextCompat.startForegroundService(this@MainActivity, intent)
                             val conn = object : ServiceConnection {
                                 override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                                    gatewayService = (service as? GatewayForegroundService.LocalBinder)?.getService()
-                                    gatewayService?.refreshChecklist()
+                                    val svc = (service as? GatewayForegroundService.LocalBinder)?.getService()
+                                    gatewayService = svc
+                                    activeGatewayService = svc
+                                    svc?.refreshChecklist()
                                 }
 
                                 override fun onServiceDisconnected(name: ComponentName?) {
                                     gatewayService = null
+                                    activeGatewayService = null
                                 }
                             }
                             bindService(intent, conn, Context.BIND_AUTO_CREATE)
                             onDispose {
+                                activeGatewayService = null
                                 runCatching { unbindService(conn) }
                             }
                         }
@@ -195,6 +217,13 @@ class MainActivity : ComponentActivity() {
                             onToggleMuteHardware = { gatewayService?.setMuteActualHardware(it) },
                             onToggleVirtualHeadphone = { gatewayService?.setVirtualHeadphoneEnabled(it) },
                             onToggleMuteAndroidMic = { gatewayService?.setMuteAndroidMicDuringRelay(it) },
+                            onCopyAudioDiagnostics = {
+                                val report = gatewayService?.getAudioDiagnosticsSummary()
+                                    ?: "Start relay service first to inspect hardware mixers."
+                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Simple Call Audio Diagnostics", report))
+                                gatewayService?.setStatusNote("Copied audio mixer diagnostics.")
+                            },
                             onToggleAutoNetwork = { gatewayService?.setAutoNetworkRecoveryEnabled(it) },
                             onSaveHotspotConfig = { ssid, pass -> gatewayService?.saveHotspotConfig(ssid, pass) },
                             onInstallApkUpdate = {

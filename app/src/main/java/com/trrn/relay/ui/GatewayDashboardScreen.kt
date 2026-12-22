@@ -99,6 +99,7 @@ fun GatewayDashboardScreen(
     onToggleMuteHardware: (Boolean) -> Unit = {},
     onToggleVirtualHeadphone: (Boolean) -> Unit = {},
     onToggleMuteAndroidMic: (Boolean) -> Unit = {},
+    onCopyAudioDiagnostics: () -> Unit = {},
     onToggleAutoNetwork: (Boolean) -> Unit = {},
     onSaveHotspotConfig: (String, String) -> Unit = { _, _ -> },
     onInstallApkUpdate: () -> Unit = {},
@@ -163,11 +164,11 @@ fun GatewayDashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Extra: Force software mic mute flag", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("Legacy OS Mic Mute (Fallback Only)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Hardware mic mixers are already muted above. Only turn this on if room sound still leaks—turn off if it silences your iPhone mic.",
+                                    "Leave OFF recommended: Android mic hardware mixers are already muted automatically while keeping your iPhone voice flowing. On MediaTek/Qualcomm, turning this ON also silences your iPhone mic.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF475569)
+                                    color = if (state.muteAndroidMicDuringRelay) Color(0xFFB45309) else Color(0xFF475569)
                                 )
                             }
                             Switch(
@@ -199,6 +200,12 @@ fun GatewayDashboardScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF0F766E)
                         )
+                        OutlinedButton(
+                            onClick = onCopyAudioDiagnostics,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Copy Audio Mixer Diagnostics")
+                        }
                     }
                 }
 

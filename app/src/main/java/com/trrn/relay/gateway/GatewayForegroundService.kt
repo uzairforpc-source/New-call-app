@@ -7,8 +7,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
 import android.media.AudioManager
@@ -185,6 +187,8 @@ class GatewayForegroundService : Service() {
     private val _state = MutableStateFlow(GatewayDashboardState())
     val state: StateFlow<GatewayDashboardState> = _state.asStateFlow()
 
+    private var volumeKeyReceiver: BroadcastReceiver? = null
+
     inner class LocalBinder : Binder() {
         fun getService(): GatewayForegroundService = this@GatewayForegroundService
     }
@@ -265,6 +269,28 @@ class GatewayForegroundService : Service() {
                 )
                 val label = if (route == 8) "SPEAKER" else "EARPIECE"
                 appendLog("Re-locked audio silence after ROM switched route to $label.")
+            }
+        }
+        val volReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != "android.media.VOLUME_CHANGED_ACTION") return
+                val streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
+                if (streamType == AudioManager.STREAM_RING || streamType == AudioManager.STREAM_VOICE_CALL) {
+                    if (TelecomStateRegistry.callState.value == CallState.RINGING &&
+                        TelecomStateRegistry.callDirection.value == "in"
+                    ) {
+                        silenceIncomingRinger(notifyPeer = true, source = "volume button")
+                    }
+                }
+            }
+        }
+        volumeKeyReceiver = volReceiver
+        runCatching {
+            val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(volReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(volReceiver, filter)
             }
         }
         createNotificationChannel()
@@ -389,6 +415,31 @@ class GatewayForegroundService : Service() {
         }
     }
 
+    fun getAudioDiagnosticsSummary(): String = virtualAudioRouter.getDiagnosticsSummary()
+
+    fun silenceIncomingRinger(notifyPeer: Boolean = true, source: String = "local") {
+        if (TelecomStateRegistry.callState.value != CallState.RINGING ||
+            TelecomStateRegistry.callDirection.value != "in"
+        ) {
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { getSystemService(TelecomManager::class.java)?.silenceRinger() }
+        }
+        cancelIncomingAckAndFallbackRing()
+        virtualAudioRouter.silenceRingerNow(serviceScope)
+        appendLog("Incoming call silenced via $source.")
+        if (notifyPeer && hasCallClientConnected() && !androidLocalCallOnly) {
+            broadcastToCallClients(
+                SignalingEnvelope(
+                    type = "CALL_SILENCED",
+                    requestId = TelecomStateRegistry.activeRequestId.value,
+                    timestamp = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
     fun setMuteAndroidMicDuringRelay(enabled: Boolean) {
         prefs.setMuteAndroidMicDuringRelay(enabled)
         _state.value = _state.value.copy(muteAndroidMicDuringRelay = enabled)
@@ -396,8 +447,8 @@ class GatewayForegroundService : Service() {
             engageSilentRelayAudioMode(silenceIncomingRing = false)
         }
         appendLog(
-            if (enabled) "Android room mic mute enabled (disable if caller cannot hear iPhone voice)."
-            else "Android room mic left open so modem TX never mutes iPhone voice."
+            if (enabled) "Legacy OS mic mute ON (WARNING: on MediaTek/Qualcomm this can also mute your iPhone voice)."
+            else "Using hardware mic-mixer isolation (keeps iPhone voice flowing while cutting Android room mic)."
         )
     }
 
@@ -1710,6 +1761,8 @@ class GatewayForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { volumeKeyReceiver?.let { unregisterReceiver(it) } }
+        volumeKeyReceiver = null
         TelecomStateRegistry.onEarlyCallAudioGuard = null
         TelecomStateRegistry.isActorConnected = false
         androidLocalCallOnly = false
@@ -2212,6 +2265,10 @@ class GatewayForegroundService : Service() {
                     if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
                     TelecomStateRegistry.rejectWaitingCall()
                     appendLog("Declined waiting call.")
+                }
+                "SILENCE_RINGER" -> {
+                    if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
+                    silenceIncomingRinger(notifyPeer = false, source = "iPhone")
                 }
                 "RECORD_START" -> {
                     if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return

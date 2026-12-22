@@ -28,13 +28,18 @@ cmd appops set "$PKG" AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore >/dev/null 2>&1 |
 cmd appops set "$PKG" SCHEDULE_EXACT_ALARM allow >/dev/null 2>&1 || true
 cmd appops set "$PKG" USE_FULL_SCREEN_INTENT allow >/dev/null 2>&1 || true
 
-# Disable MediaTek DuraSpeed (prevents XOS 14 / Infinix Note 30 from killing background sockets)
+# Disable MediaTek DuraSpeed & Android 14 cached app freezer (prevents XOS 14 / Infinix Note 30 4G from freezing sockets)
 settings put global setting.duraspeed.enabled 0 >/dev/null 2>&1 || true
+device_config put activity_manager_native_boot use_freezer false >/dev/null 2>&1 || true
+cmd appops set "$PKG" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 || true
+cmd appops set "$PKG" CHANGE_WIFI_STATE allow >/dev/null 2>&1 || true
 
-# Keep Wi-Fi awake and low-latency when screen is locked
+# Keep Wi-Fi and hotspot interfaces awake and low-latency when screen is locked
 settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true
 if command -v iw >/dev/null 2>&1; then
-  iw dev wlan0 set power_save off >/dev/null 2>&1 || true
+  for IFACE in wlan0 wlan1 ap0; do
+    iw dev "$IFACE" set power_save off >/dev/null 2>&1 || true
+  done
 fi
 
 # Grant required runtime & privileged audio permissions (best-effort)

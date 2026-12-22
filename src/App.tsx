@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  ChevronUp,
   Clock,
   Grid3X3,
   MessageSquare,
@@ -74,6 +75,7 @@ export default function App() {
   const [blockedNumbers, setBlockedNumbers] = useState<string[]>(loadSavedBlocked);
   const [codec, setCodec] = useState<'pcm' | 'adpcm'>(loadSavedCodec);
   const [openThreadAddress, setOpenThreadAddress] = useState<string | null>(null);
+  const [isKeypadExpanded, setIsKeypadExpanded] = useState<boolean>(true);
   const [activeCall, setActiveCall] = useState<{ number: string; simSlot: number } | null>(null);
 
   useEffect(() => {
@@ -245,8 +247,9 @@ export default function App() {
             <span>
               <strong className="text-white">T9 &amp; number search:</strong> type{' '}
               <span className="font-semibold text-white">228</span> for Abu or{' '}
-              <span className="font-semibold text-white">0317</span> for matching numbers, and
-              tap the keypad icon to collapse or expand.
+              <span className="font-semibold text-white">0317</span> for matching numbers. Tap
+              the bottom <strong className="text-white">Keypad</strong> tab again to shrink or
+              expand it.
             </span>
           </li>
           <li className="flex gap-2.5">
@@ -267,9 +270,9 @@ export default function App() {
           <li className="flex gap-2.5">
             <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-amber-400" />
             <span>
-              <strong className="text-white">Calling upgrades:</strong> keypad tones, hold,
-              call waiting swap, local call recording, spam blocking, delivery ticks, and 4:1
-              compressed audio.
+              <strong className="text-white">Calling &amp; audio fixes:</strong> deeper Android
+              speaker/mic hardware isolation (keeps iPhone voice flowing), volume-button call
+              silencing, hold, call waiting swap, recording, spam block, and 4:1 audio.
             </span>
           </li>
         </ul>
@@ -322,6 +325,7 @@ export default function App() {
               selectedSimSlot={selectedSimSlot}
               onSelectSim={setSelectedSimSlot}
               contacts={INITIAL_CONTACTS}
+              isExpanded={isKeypadExpanded}
               onCall={handleStartCall}
               onMessage={handleMessageNumber}
             />
@@ -370,21 +374,34 @@ export default function App() {
           >
             {navItems.map(({ key, label, icon: Icon, badge }) => {
               const active = tab === key;
+              const isKeypadTab = key === 'keypad';
+              const ShownIcon = isKeypadTab && active && !isKeypadExpanded ? ChevronUp : Icon;
               return (
                 <button
                   key={key}
                   type="button"
                   onClick={() => {
+                    if (isKeypadTab && tab === 'keypad') {
+                      setIsKeypadExpanded((prev) => !prev);
+                      return;
+                    }
                     setOpenThreadAddress(null);
                     setTab(key);
                   }}
                   aria-current={active ? 'page' : undefined}
+                  aria-label={
+                    isKeypadTab && active
+                      ? isKeypadExpanded
+                        ? 'Collapse keypad'
+                        : 'Expand keypad'
+                      : label
+                  }
                   className={`relative flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold transition cursor-pointer ${
                     active ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
                   <span className="relative">
-                    <Icon className="h-5 w-5" />
+                    <ShownIcon className="h-5 w-5" />
                     {badge && badge > 0 ? (
                       <span className="absolute -right-2 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
                         {badge}

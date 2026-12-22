@@ -68,6 +68,10 @@ class VirtualAudioRouter(
     @Volatile private var currentMuteAndroidMic: Boolean = false
     @Volatile private var currentUplinkUsesVoiceStream: Boolean = false
     @Volatile private var mixerDumpWrittenForCall: Boolean = false
+    @Volatile private var physicalMicParamsApplied: Boolean = false
+    @Volatile private var lastMutedOutputCount: Int = 0
+    @Volatile private var lastMutedMicCount: Int = 0
+    @Volatile private var lastUnmatchedHints: List<String> = emptyList()
 
     private val savedSystemSettings = ConcurrentHashMap<String, String>()
     // Key: (cardIndex, controlName) -> original value before we muted it
@@ -258,13 +262,18 @@ class VirtualAudioRouter(
                 protectGlobalVoice = protectGlobalVoice
             )
             setVoiceAttributesVolumeZero(includeRing = silenceIncomingRing)
-            // Only assert AudioManager.isMicrophoneMute when user explicitly opted in, because
-            // on many Qualcomm/MTK/Samsung HALs it sets modem voice_set_mic_mute(1) which also
-            // silences TYPE_TELEPHONY (incall_music) uplink injection from the iPhone mic.
             if (muteAndroidMic) {
                 am.isMicrophoneMute = true
             } else if (am.isMicrophoneMute) {
                 am.isMicrophoneMute = false
+            }
+            // Hint the HAL to turn off secondary/noise-cancel room mics without touching modem UL
+            if (!physicalMicParamsApplied) {
+                runCatching {
+                    am.setParameters("dualmic_enabled=false")
+                    am.setParameters("anc_enabled=false")
+                }
+                physicalMicParamsApplied = true
             }
             if (enableVirtualHeadphone) {
                 TelecomStateRegistry.setWiredHeadsetRoute()
@@ -357,13 +366,13 @@ class VirtualAudioRouter(
                     )
                 }
                 ticks++
-                // Re-assert root volumes + discovered hardware mixer mutes every ~500ms or immediately on bounce
-                if (volumeJumped || mixerScanPending.get() || ticks % 2 == 0) {
-                    if (mixerScanPending.compareAndSet(true, false)) {
-                        rescanMixerSync(currentSilenceIncomingRing)
-                    } else {
-                        applyRootSilenceAndReassertSync(currentSilenceIncomingRing)
-                    }
+                // Re-scan every ~2s during active calls to catch SmartPA / earpiece / mic controls
+                // that the HAL powers on late (e.g., when the remote party picks up or on call waiting).
+                val shouldFullRescan = mixerScanPending.compareAndSet(true, false) || (ticks % 8 == 0)
+                if (shouldFullRescan) {
+                    rescanMixerSync(currentSilenceIncomingRing)
+                } else if (volumeJumped || ticks % 2 == 0) {
+                    applyRootSilenceAndReassertSync(currentSilenceIncomingRing)
                 }
             }
         }
@@ -450,6 +459,13 @@ class VirtualAudioRouter(
                     restoreStreamDeviceVolume(AudioManager.STREAM_MUSIC, curMusic)
                 }
                 runCatching { am.isMicrophoneMute = savedMute ?: false }
+                if (physicalMicParamsApplied) {
+                    physicalMicParamsApplied = false
+                    runCatching {
+                        am.setParameters("dualmic_enabled=true")
+                        am.setParameters("anc_enabled=true")
+                    }
+                }
                 @Suppress("DEPRECATION")
                 if (savedSpeaker != null) {
                     am.isSpeakerphoneOn = savedSpeaker
@@ -745,6 +761,10 @@ class VirtualAudioRouter(
                 }
             }
 
+            lastMutedOutputCount = activeMixerOutputKeys.size
+            lastMutedMicCount = activeMixerMicKeys.size
+            lastUnmatchedHints = candidateHints.take(18)
+
             if ((activeMixerOutputKeys.isEmpty() || activeMixerMicKeys.isEmpty()) && !mixerDumpWrittenForCall) {
                 mixerDumpWrittenForCall = true
                 val dumpCmd = if (tool.endsWith("amixer")) {
@@ -754,9 +774,51 @@ class VirtualAudioRouter(
                 } else {
                     "${shQuote(tool)} 2>/dev/null"
                 }
-                RootShell.exec("($dumpCmd) | head -n 500 > /data/local/tmp/simplecall_mixer_dump.txt 2>/dev/null", timeoutMs = 6_000L)
+                RootShell.exec("($dumpCmd) | head -n 600 > /data/local/tmp/simplecall_mixer_dump.txt 2>/dev/null", timeoutMs = 6_000L)
             }
         }
+    }
+
+    /**
+     * Builds a short human-readable summary of locked hardware speaker & mic controls
+     * and any unmatched candidates to help diagnose tricky ROMs.
+     */
+    fun getDiagnosticsSummary(): String {
+        val outList = activeMixerOutputKeys.take(10).joinToString(", ") { "c${it.first}:${it.second}" }
+        val micList = activeMixerMicKeys.take(10).joinToString(", ") { "c${it.first}:${it.second}" }
+        val hints = lastUnmatchedHints.take(10).joinToString(", ")
+        return buildString {
+            append("Model: ${Build.MODEL} (${Build.HARDWARE})\n")
+            append("Route: $lastRouteNote\n")
+            append("Speaker mixers muted: ${activeMixerOutputKeys.size.coerceAtLeast(lastMutedOutputCount)}")
+            if (outList.isNotEmpty()) append(" [$outList]")
+            append("\n")
+            append("Mic mixers muted: ${activeMixerMicKeys.size.coerceAtLeast(lastMutedMicCount)}")
+            if (micList.isNotEmpty()) append(" [$micList]")
+            append("\n")
+            append("Legacy SW mic mute: $currentMuteAndroidMic\n")
+            if (hints.isNotEmpty()) append("Unmatched hints: $hints\n")
+            append("Full dump path: /data/local/tmp/simplecall_mixer_dump.txt")
+        }
+    }
+
+    /**
+     * Allows user to immediately silence the physical ringer when a hardware volume key is pressed.
+     */
+    fun silenceRingerNow(scope: CoroutineScope) {
+        currentSilenceIncomingRing = true
+        val am = audioManager ?: return
+        runCatching {
+            zeroStream(am, AudioManager.STREAM_RING)
+            zeroStream(am, AudioManager.STREAM_NOTIFICATION)
+            setVoiceDeviceVolumesZero(
+                includeRing = true,
+                keepUplinkUnmuted = currentKeepUplinkUnmuted,
+                protectGlobalVoice = currentKeepUplinkUnmuted && currentUplinkUsesVoiceStream
+            )
+            setVoiceAttributesVolumeZero(includeRing = true)
+        }
+        applyRootSilenceAndReassertAsync(scope, silenceIncomingRing = true)
     }
 
     private fun resolveMixerTool(): String? {
@@ -1071,17 +1133,28 @@ class VirtualAudioRouter(
         val n = rawName.lowercase().trim()
         if (n.isEmpty()) return false
 
-        // Hard deny-list (protects VOICE_CALL capture, TX uplink, DSP & routing graph)
+        // Hard deny-list (protects VOICE_CALL capture, TX uplink, DSP & core call routing graph)
         val blockedTokens = listOf(
             "tx", "adc", "dec", "mic", "dmic", "amic", "uplink", "_ul", "ul_", "ul ",
             "record", "incall_rec", "voc_rec", "audio_rec", "voice_rec", "call_rec",
             "pcm_rec", "ul_rec", "rec_vol", "rec_gain", "rec_switch", "rec_mute",
             "capture", "modem", "afe", "q6", "mmode", "slim", "mi2s", "tdm", "i2s",
             "pcm", "bgs", "speech_", "md_", "dsp", "multimedia", "loopback", "voip",
-            "voice_call", "voc", "mux", "mixer", "routing", "in_call", "incall", "vi_", "iv_",
-            "anc", "ecns", "sidetone", "comp"
+            "voice_call", "voc", "routing", "in_call", "incall", "vi_", "iv_",
+            "anc", "ecns", "sidetone"
         )
         if (blockedTokens.any { n.contains(it) }) return false
+
+        // Safe analog output muxes (only altered when ENUM offers Off/Open/Mute/None/Zero!)
+        val safeOutputMuxes = listOf(
+            "rcv mux", "rcv_mux", "ear mux", "ear_mux", "earpiece mux", "receiver mux",
+            "lol mux", "lol_mux", "lor mux", "lor_mux", "hpl mux", "hpl_mux", "hpr mux", "hpr_mux",
+            "spk mux", "spk_mux", "spkl mux", "spkr mux", "spkl_mux", "spkr_mux",
+            "headphone mux", "headset mux", "dac in mux"
+        )
+        if (safeOutputMuxes.any { n.contains(it) }) return true
+
+        if (n.contains("mux") || n.contains("mixer") || n.contains("comp")) return false
 
         // Safe allow-list: physical transducer amps, switches, PAs, PGAs & output digital volumes
         val exactOrPrefix = listOf(
@@ -1094,32 +1167,37 @@ class VirtualAudioRouter(
             "speaker", "spk switch", "spk_switch", "spk pa", "spk_pa", "spk amp", "spk_amp",
             "spk_vol", "spk volume", "spk gain", "spk_gain", "spk mute", "spk_mute", "spk_dig",
             "spk_out", "spk_dac", "spk_rdac", "spk_pga", "spk_en", "spk_l", "spk_r", "l_spk",
-            "r_spk", "spk_boost", "spkr", "spkrleft", "spkrright", "spkrmono", "ext_speaker",
+            "r_spk", "spk_boost", "spkl", "spkr", "spkrleft", "spkrright", "spkrmono", "ext_speaker",
             "ext_spk", "int_spk", "main speaker", "sub speaker", "bottom speaker", "top speaker",
             "l_speaker", "r_speaker", "top_spk", "bot_spk", "sub_spk", "main_spk", "vol_spk",
             "smartpa", "smart_pa", "pa enable", "pa_enable", "pa switch", "pa_switch",
             "pa_en", "pa_mute", "pa mute", "pa_gain", "pa_vol", "pa_boost", "pa_l", "pa_r",
-            "classd", "tfa", "aw88", "aw87", "fs16", "fs18", "sia81", "cs35l", "cs40l", "max98",
-            "tas25", "tas27", "rt55", "nau88", "es92", "mt635", "mt636", "wsa_rx", "wsa rx", "wsa_pa",
-            "aw_dev", "aw_pa", "aw_spk", "aw882", "aw883", "awinic", "audio_amp_l", "audio_amp_r",
-            "speaker_amp", "voice_amp", "ext_speaker_amp", "audio_speaker_pga", "speaker_pga",
-            "receiver_pga", "handset_pga", "mtk_spk", "adda_dl_gain", "hpl_pga", "hpr_pga",
-            "headset_pgal", "headset_pgar", "lol_pga", "dl1_vol", "dl2_vol",
+            "classd", "tfa", "tfa98", "aw88", "aw87", "fs16", "fs18", "fs18xx", "sia81", "sia81xx",
+            "cs35l", "cs40l", "max98", "tas25", "tas27", "rt55", "nau88", "es92",
+            "mt635", "mt6357", "mt6358", "mt6359", "mt636", "mt6366", "mt6789",
+            "wsa_rx", "wsa rx", "wsa_pa", "aw_dev", "aw_dev_0", "aw_dev_1", "aw_pa", "aw_spk",
+            "aw882", "aw883", "awinic", "audio_amp_l", "audio_amp_r",
+            "speaker_amp", "voice_amp", "ext_speaker_amp", "ext_spk_amp", "audio_speaker_pga",
+            "speaker_pga", "receiver_pga", "handset_pga", "handset_pga_gain", "headset_pga_gain",
+            "lol_pga_gain", "hpl_pga_gain", "hpr_pga_gain", "audio_spk", "audio_rcv", "smartpa_",
+            "mtk_spk", "adda_dl_gain", "adda_dl_vol", "adda_dl_mute",
+            "hpl_pga", "hpr_pga", "hp_l", "hp_r", "ear_pga", "headset_pgal", "headset_pgar",
+            "lol_pga", "lor_pga", "dl1_vol", "dl2_vol", "dl1_gain", "dl2_gain", "dl_gain",
             "spkout", "audio_amp", "audio_speaker", "audio_earpiece", "amp_switch", "amp switch",
             "amp_en", "amp_gain", "amp gain", "headset_speaker_amp",
             "hphl", "hphr", "hph ", "hph_", "headphone", "headset volume", "headset_pga",
-            "headset_vol", "hpout", "lol_", "lor_", "lo1_", "lo2_", "lineout", "dl1_gain", "dl2_gain",
-            "dvc_rx", "dac volume", "dac gain"
+            "headset_vol", "hpout", "lol_", "lor_", "lo1_", "lo2_", "lineout",
+            "dvc_rx", "dac volume", "dac gain", "dac_vol", "dac_gain"
         )
         if (exactOrPrefix.any { n.contains(it) }) return true
         if (Regex("""\brcv\b""").containsMatchIn(n)) return true
         if (Regex("""\b(?:spk|ear|rcv)\d*[_\s](?:vol|volume|gain|mute|switch|en|pa|amp)\b""").containsMatchIn(n)) return true
 
-        // Qualcomm / Bolero / WCD codec RX Digital Volume controls (strictly post-AFE hardware codec gain)
-        if (Regex("""^(?:rx_macro\s+|rx_|wcd_|bolero_)?rx\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
-        if (Regex("""^wsa_rx\d+\s+(?:digital\s+volume|switch)$""").matches(n)) return true
-        if (Regex("""^(?:rx_macro\s+)?rx\s*int\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
-        if (Regex("""^cdc_rx\d+\s+(?:digital\s+volume|switch)$""").matches(n)) return true
+        // Qualcomm / Bolero / WCD codec RX Digital Volume & Mute controls (post-AFE hardware codec gain)
+        if (Regex("""^(?:rx_macro\s+|rx_rx|rx_|wcd_|bolero_)?rx\d+\s+(?:mix\s+)?digital\s+(?:volume|mute)$""").matches(n)) return true
+        if (Regex("""^wsa_rx\d+\s+(?:digital\s+(?:volume|mute)|switch)$""").matches(n)) return true
+        if (Regex("""^(?:rx_macro\s+)?rx\s*int\d+\s+(?:mix\s+)?digital\s+(?:volume|mute)$""").matches(n)) return true
+        if (Regex("""^cdc_rx\d+\s+(?:digital\s+(?:volume|mute)|switch)$""").matches(n)) return true
 
         return false
     }
@@ -1127,7 +1205,7 @@ class VirtualAudioRouter(
     /**
      * Hardware microphone filter:
      * Mutes ONLY physical analog/digital microphone input stages (ADC/DEC/DMIC/AMIC/MICBIAS/
-     * TX Digital Volume/UL_PGA) so the Android room mic is completely dead during relayed calls
+     * Preamp/TX Digital Volume/UL_PGA) so the Android room mic is completely dead during relayed calls
      * WITHOUT touching modem DSP incall_music (TYPE_TELEPHONY) uplink injection or VOICE_CALL capture.
      */
     private fun isSafePhysicalMicControl(rawName: String): Boolean {
@@ -1145,23 +1223,40 @@ class VirtualAudioRouter(
         if (Regex("""\bear\b""").containsMatchIn(n)) return false
 
         val micAllow = listOf(
-            "dmic", "amic", "micbias", "mic_bias", "mic pga", "mic_pga", "audio_mic_pga",
-            "pga_mic", "mic switch", "mic_switch", "mic mute", "mic_mute", "mic volume",
-            "mic_vol", "mic gain", "mic_gain", "main mic", "main_mic", "sub mic", "sub_mic",
-            "rear mic", "rear_mic", "back mic", "back_mic", "pri_mic", "sec_mic", "tert_mic",
-            "quat_mic", "handset mic", "headset mic", "headset_mic", "builtin mic", "builtin_mic",
+            "dmic", "dmic0", "dmic1", "dmic2", "dmic3", "amic", "amic_", "dmic_",
+            "micbias", "mic_bias", "mic_bias0", "mic_bias1", "mic_bias2", "mic_bias3",
+            "mic1_bias", "mic2_bias", "audio_mic_bias",
+            "mic pga", "mic_pga", "audio_mic_pga", "pga_mic", "mic switch", "mic_switch",
+            "mic mute", "mic_mute", "mic volume", "mic_vol", "mic gain", "mic_gain",
+            "main mic", "main_mic", "main_mic_switch", "sub mic", "sub_mic", "sub_mic_switch",
+            "rear mic", "rear_mic", "back mic", "back_mic", "top mic", "top_mic",
+            "bot mic", "bot_mic", "bottom mic", "bottom_mic",
+            "ref mic", "ref_mic", "ref_mic_switch", "aux mic", "aux_mic",
+            "pri_mic", "sec_mic", "tert_mic", "quat_mic",
+            "handset mic", "headset mic", "headset_mic", "builtin mic", "builtin_mic",
             "int_mic", "ext_mic", "in_mic", "adc_gain", "adc volume", "adc_vol", "adc_mute",
-            "audio_preamp", "audio_adc_", "adc_l_gain", "adc_r_gain", "mtk_mic", "adda_ul_gain",
-            "ul_vol", "pga1_", "pga2_", "pga3_", "pga4_", "audio_pga1", "audio_pga2", "mt_mic",
-            "ul_pga", "ul_gain", "ul1_gain", "ul2_gain", "tx_adc", "in1l", "in1r", "in2l", "in2r",
+            "audio_preamp", "audio_preamp1_switch", "audio_preamp2_switch",
+            "preamp1", "preamp2", "preamp_l", "preamp_r",
+            "audio_adc_", "audio_adc_1", "audio_adc_2", "audio_adc_3", "audio_adc_4",
+            "audio_mic1", "audio_mic2", "audio_mic3",
+            "mt6366_adc", "mt6358_adc", "mt6359_adc",
+            "adc_1_switch", "adc_2_switch", "adc_3_switch", "adc0_switch", "adc1_switch",
+            "adc2_switch", "adc3_switch", "adc_l_gain", "adc_r_gain", "mtk_mic",
+            "adda_ul_gain", "adda_ul_vol", "adda_ul_mute", "audio_ul_gain", "ul_vol", "ul_mute",
+            "ul1_vol", "ul2_vol", "pga1_", "pga2_", "pga3_", "pga4_",
+            "audio_pga1", "audio_pga2", "audio_pga3", "audio_pga4",
+            "audio_pga1_setting", "audio_pga2_setting", "audio_pga3_setting", "audio_pga4_setting",
+            "pga_l", "pga_r",
+            "mt_mic", "ul_pga", "ul_gain", "ul1_gain", "ul2_gain", "tx_adc",
+            "in1l", "in1r", "in2l", "in2r", "in3l", "in3r", "in1_pga", "in2_pga",
             "mbhc_btn", "mbhc bias"
         )
         if (micAllow.any { n.contains(it) }) return true
 
-        // Codec TX/DEC/ADC/MIC per-channel volume & switches (strictly physical mic front-end)
-        if (Regex("""^(?:tx_macro\s+|tx_|wcd_|bolero_)?tx\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
-        if (Regex("""^(?:va_|tx_)?dec\d+\s+(?:volume|switch|mute)$""").matches(n)) return true
-        if (Regex("""^(?:va_)?dmic\d*(?:\s+(?:volume|gain|switch|mute))?$""").matches(n)) return true
+        // Codec TX/DEC/ADC/MIC per-channel volume, mute & switches (strictly physical mic front-end)
+        if (Regex("""^(?:tx_macro\s+|tx_tx|tx_|wcd_|bolero_)?tx\d+\s+(?:mix\s+)?digital\s+(?:volume|mute)$""").matches(n)) return true
+        if (Regex("""^(?:va_|tx_)?dec\d+[_\s]+(?:volume|switch|mute)$""").matches(n)) return true
+        if (Regex("""^(?:va_)?dmic\d*(?:[_\s]+(?:volume|gain|switch|mute))?$""").matches(n)) return true
         if (Regex("""^amic\d*(?:[_\s]+(?:volume|gain|switch|mute))?$""").matches(n)) return true
         if (Regex("""^mic\d+[_\s]+(?:volume|vol|gain|switch|mute)$""").matches(n)) return true
         if (Regex("""^adc\d+[_\s]+(?:volume|vol|gain|switch|mute)$""").matches(n)) return true
@@ -1291,9 +1386,12 @@ class VirtualAudioRouter(
             for (device in VOICE_OUTPUT_DEVICES) {
                 runCatching { method.invoke(null, AudioManager.STREAM_VOICE_CALL, 0, device) }
                 runCatching { method.invoke(null, AudioManager.STREAM_DTMF, 0, device) }
-                // Also hard-zero STREAM_MUSIC on physical speakers/earpiece so USAGE_MEDIA uplink
-                // or early media can NEVER leak out of Android hardware (TELEPHONY_TX is boosted below).
-                runCatching { method.invoke(null, AudioManager.STREAM_MUSIC, 0, device) }
+                // Hard-zero STREAM_MUSIC ONLY on physical transducers — never on DEVICE_OUT_DEFAULT,
+                // because some MediaTek HALs map USAGE_MEDIA Telephony Tx fallback to DEVICE_OUT_DEFAULT
+                // and zeroing it would silence the iPhone microphone uplink!
+                if (device != DEVICE_OUT_DEFAULT) {
+                    runCatching { method.invoke(null, AudioManager.STREAM_MUSIC, 0, device) }
+                }
                 if (includeRing) {
                     runCatching { method.invoke(null, AudioManager.STREAM_RING, 0, device) }
                     runCatching { method.invoke(null, AudioManager.STREAM_NOTIFICATION, 0, device) }

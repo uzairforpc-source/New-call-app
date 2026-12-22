@@ -27,11 +27,14 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     var onReplySms: ((String, String, Int) -> Void)?
     var onOpenMessages: ((String?) -> Void)?
     var onOpenRecents: (() -> Void)?
+    var onVolumeSilence: (() -> Void)?
 
     private var ringPlayer: AVAudioPlayer?
     private var previewPlayer: AVAudioPlayer?
     private var onPreviewFinished: (() -> Void)?
     private var vibrateTimer: Timer?
+    private var volumeObservation: NSKeyValueObservation?
+    private var initialRingVolume: Float = 0
     private var availableSounds: Set<String> = []
     private var smsIconMasterUrl: URL?
     private var otpIconMasterUrl: URL?
@@ -653,6 +656,21 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         if vibrate {
             scheduleVibration(pattern: vibratePattern)
         }
+        startVolumeSilenceObserver(session: session)
+    }
+
+    private func startVolumeSilenceObserver(session: AVAudioSession) {
+        volumeObservation?.invalidate()
+        initialRingVolume = session.outputVolume
+        volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+            guard let self, let newVol = change.newValue else { return }
+            if abs(newVol - self.initialRingVolume) > 0.001 {
+                DispatchQueue.main.async {
+                    self.stopRingtone()
+                    self.onVolumeSilence?()
+                }
+            }
+        }
     }
 
     func previewRingtone(
@@ -719,6 +737,8 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     }
 
     func stopRingtone() {
+        volumeObservation?.invalidate()
+        volumeObservation = nil
         ringPlayer?.stop()
         ringPlayer = nil
         vibrateTimer?.invalidate()
