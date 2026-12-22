@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Simple Call</string>
+    <string name="gateway_channel_name">Simple Call Background Service</string>
+    <string name="ussd_accessibility_description">Lets Simple Call read and reply to interactive USSD menus (such as *786#) from your paired iPhone. Only active during a USSD session.</string>
+</resources>

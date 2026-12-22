@@ -1,0 +1,6 @@
+{
+  "name": "Simple Call",
+  "description": "Dual-phone call and SMS relay companion preview with T9 keypad search, persistent SIM switching, empty new-message thread view, call waiting, recording, delivery receipts, and security controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

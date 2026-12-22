@@ -1,0 +1,17 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.gradle/
+app/build/
+local.properties
+*.ipa
+*.apk
+public/*.apk
+public/*.zip
+ios/SimpleCallActor/build/
+ios/SimpleCallActor/Payload/

@@ -1,0 +1,2194 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+struct ActorRootView: View {
+    @ObservedObject var client: ActorClient
+    @State private var selectedTab: Int = 2 // Keypad default
+    @State private var dialNumber: String = ""
+    @State private var pendingSmsAddress: String? = nil
+
+    var body: some View {
+        ZStack {
+            Group {
+                if client.isIncomingRinging {
+                    IosIncomingCallScreen(client: client)
+                } else if client.isInCall {
+                    IosInCallScreen(client: client)
+                } else if !client.isBound {
+                    IosPairingScreen(client: client)
+                } else {
+                    TabView(selection: $selectedTab) {
+                        IosRecentsView(client: client) { number, slot in
+                            client.selectSimSlot(slot)
+                            dialNumber = number
+                            client.placeCall(number)
+                        }
+                        .tabItem {
+                            Image(systemName: "clock.fill")
+                            Text("Recents")
+                        }
+                        .badge(client.missedCallsCount)
+                        .tag(0)
+
+                        IosContactsView(
+                            client: client,
+                            onCall: { number in
+                                dialNumber = number
+                                client.placeCall(number)
+                            },
+                            onMessage: { number in
+                                pendingSmsAddress = number
+                                selectedTab = 3
+                            }
+                        )
+                        .tabItem {
+                            Image(systemName: "person.crop.circle.fill")
+                            Text("Contacts")
+                        }
+                        .tag(1)
+
+                        IosKeypadView(
+                            client: client,
+                            dialNumber: $dialNumber,
+                            onMessage: { number in
+                                pendingSmsAddress = number
+                                selectedTab = 3
+                            }
+                        )
+                            .tabItem {
+                                Image(systemName: "circle.grid.3x3.fill")
+                                Text("Keypad")
+                            }
+                            .tag(2)
+
+                        IosMessagesView(client: client, openAddress: $pendingSmsAddress)
+                            .tabItem {
+                                Image(systemName: "message.fill")
+                                Text("Messages")
+                            }
+                            .badge(client.unreadMessagesCount)
+                            .tag(3)
+
+                        IosSettingsView(client: client)
+                            .tabItem {
+                                Image(systemName: "gearshape.fill")
+                                Text("Settings")
+                            }
+                            .tag(4)
+                    }
+                    .tint(Color(red: 0.20, green: 0.78, blue: 0.35))
+                    .onChange(of: selectedTab) { next in
+                        if next == 0 {
+                            client.markRecentsSeen()
+                            client.syncCallLog()
+                        } else if next == 3 {
+                            client.markMessagesRead()
+                            client.syncMessages()
+                        }
+                    }
+                    .onChange(of: client.requestedTab) { next in
+                        if let next {
+                            selectedTab = next
+                            client.requestedTab = nil
+                        }
+                    }
+                }
+            }
+
+            if client.isBound && !client.isInCall && !client.isIncomingRinging,
+               let bubble = client.activeReplyBubble {
+                VStack {
+                    IosReplyBubbleOverlay(
+                        bubble: bubble,
+                        onExpandReply: {
+                            client.pauseReplyBubbleAutoDismiss()
+                        },
+                        onSendReply: { text in
+                            client.sendQuickReply(bubble: bubble, text: text)
+                        },
+                        onOpenThread: {
+                            let target = bubble.address
+                            client.dismissReplyBubble()
+                            selectedTab = 3
+                            client.requestedThreadAddress = target
+                        },
+                        onCopyOtp: { code in
+                            client.copyOtp(code)
+                        },
+                        onDismiss: {
+                            client.dismissReplyBubble()
+                        }
+                    )
+                    .id(bubble.id)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(20)
+            }
+
+            if let ussd = client.ussdSession {
+                IosUssdOverlay(
+                    session: ussd,
+                    onReply: { reply in
+                        client.sendUssdReply(reply)
+                    },
+                    onDismiss: {
+                        client.dismissUssdDialog()
+                    }
+                )
+            }
+        }
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: client.activeReplyBubble?.id)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background((client.isInCall ? Color(red: 0.07, green: 0.11, blue: 0.18) : Color.white).ignoresSafeArea())
+        .onChange(of: client.callState) { next in
+            if next == .idle {
+                dialNumber = ""
+            }
+        }
+    }
+}
+
+struct IosReplyBubbleOverlay: View {
+    let bubble: IncomingReplyBubble
+    let onExpandReply: () -> Void
+    let onSendReply: (String) -> Void
+    let onOpenThread: () -> Void
+    let onCopyOtp: (String) -> Void
+    let onDismiss: () -> Void
+
+    @State private var isReplying = false
+    @State private var draft = ""
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(
+                        LinearGradient(
+                            colors: bubble.otpCode != nil
+                                ? [Color(red: 0.05, green: 0.56, blue: 0.34), Color(red: 0.02, green: 0.38, blue: 0.24)]
+                                : [Color(red: 0.30, green: 0.87, blue: 0.44), Color(red: 0.12, green: 0.72, blue: 0.30)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 40, height: 40)
+                    .overlay(
+                        Image(systemName: bubble.otpCode != nil ? "lock.shield.fill" : "message.fill")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(.white)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(bubble.otpBrand ?? bubble.senderDisplay)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                        Text("SIM \(bubble.simSlot + 1)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.secondary)
+                    }
+                    Text(bubble.body)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.bold())
+                        .foregroundColor(.secondary)
+                        .padding(6)
+                }
+                .accessibilityLabel("Dismiss message bubble")
+            }
+
+            HStack(spacing: 8) {
+                if let code = bubble.otpCode {
+                    Button {
+                        onCopyOtp(code)
+                        copied = true
+                    } label: {
+                        Label(copied ? "Copied \(code)" : "Copy \(code)", systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(red: 0.08, green: 0.56, blue: 0.30))
+                            .cornerRadius(14)
+                    }
+                }
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        isReplying.toggle()
+                    }
+                    if isReplying { onExpandReply() }
+                } label: {
+                    Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.16))
+                        .cornerRadius(14)
+                }
+
+                Button(action: onOpenThread) {
+                    Text("Open")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(.secondarySystemBackground))
+                        .cornerRadius(14)
+                }
+                Spacer()
+            }
+
+            if isReplying {
+                HStack(spacing: 8) {
+                    TextField("Reply to \(bubble.senderDisplay)...", text: $draft)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground))
+                        .cornerRadius(18)
+                    Button {
+                        let text = draft
+                        draft = ""
+                        onSendReply(text)
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(Color(red: 0.16, green: 0.76, blue: 0.32))
+                    }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(.systemBackground))
+        .cornerRadius(20)
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.32), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
+        .gesture(
+            DragGesture(minimumDistance: 20)
+                .onEnded { value in
+                    if value.translation.height < -24 {
+                        onDismiss()
+                    }
+                }
+        )
+    }
+}
+
+struct IosUssdOverlay: View {
+    let session: UssdSessionState
+    let onReply: (String) -> Void
+    let onDismiss: () -> Void
+    @State private var replyText: String = ""
+    @FocusState private var replyFocused: Bool
+
+    private var isInteractiveMenu: Bool {
+        session.status == "menu" || session.canReply
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                if session.status == "running" {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.2)
+                    Text("Running USSD Code")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                } else if isInteractiveMenu {
+                    Text("USSD Menu")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                } else {
+                    Text(session.status == "error" ? "USSD Error" : "Carrier Response")
+                        .font(.headline)
+                        .foregroundColor(session.status == "error" ? Color(red: 1.0, green: 0.45, blue: 0.42) : .white)
+                }
+
+                Text("\(session.code) · SIM \(session.simSlot + 1)")
+                    .font(.caption.monospaced())
+                    .foregroundColor(Color(white: 0.72))
+
+                ScrollView {
+                    Text(session.message)
+                        .font(.body)
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(isInteractiveMenu ? .leading : .center)
+                        .frame(maxWidth: .infinity, alignment: isInteractiveMenu ? .leading : .center)
+                        .padding(.horizontal, 4)
+                }
+                .frame(maxHeight: 240)
+
+                if isInteractiveMenu {
+                    HStack(spacing: 8) {
+                        TextField("Enter reply (e.g. 1)", text: $replyText)
+                            .textFieldStyle(.plain)
+                            .keyboardType(.default)
+                            .submitLabel(.send)
+                            .focused($replyFocused)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .foregroundColor(.white)
+                            .background(Color.white.opacity(0.12))
+                            .cornerRadius(10)
+                            .onSubmit {
+                                let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !trimmed.isEmpty else { return }
+                                replyText = ""
+                                onReply(trimmed)
+                            }
+
+                        Button {
+                            let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            replyText = ""
+                            onReply(trimmed)
+                        } label: {
+                            Text("Send")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(Color(red: 0.20, green: 0.78, blue: 0.35))
+                                .cornerRadius(10)
+                        }
+                        .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .onAppear {
+                        replyText = ""
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            replyFocused = true
+                        }
+                    }
+                }
+
+                Button {
+                    onDismiss()
+                } label: {
+                    Text(isInteractiveMenu ? "Cancel Session" : (session.status == "running" ? "Cancel" : "Dismiss"))
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color(white: 0.28))
+                        .cornerRadius(12)
+                }
+            }
+            .padding(22)
+            .frame(maxWidth: 330)
+            .background(Color(red: 0.15, green: 0.15, blue: 0.16))
+            .cornerRadius(20)
+            .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
+            .padding(.horizontal, 24)
+        }
+    }
+}
+
+/// Half-transparent frosted glass call backdrop inspired by iOS wallpaper translucency.
+/// iOS restricts third-party apps from reading the user's private Home Screen wallpaper image,
+/// so we pair soft ambient color orbs with a dark-tinted `.ultraThinMaterial` glass layer.
+struct GlassCallBackground: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.08, green: 0.16, blue: 0.28),
+                    Color(red: 0.06, green: 0.10, blue: 0.18),
+                    Color(red: 0.11, green: 0.09, blue: 0.20)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            Circle()
+                .fill(Color(red: 0.15, green: 0.62, blue: 0.68).opacity(0.42))
+                .frame(width: 340, height: 340)
+                .offset(x: -110, y: -240)
+                .blur(radius: 75)
+
+            Circle()
+                .fill(Color(red: 0.34, green: 0.42, blue: 0.88).opacity(0.38))
+                .frame(width: 360, height: 360)
+                .offset(x: 130, y: -90)
+                .blur(radius: 85)
+
+            Circle()
+                .fill(Color(red: 0.16, green: 0.72, blue: 0.45).opacity(0.24))
+                .frame(width: 300, height: 300)
+                .offset(x: -80, y: 260)
+                .blur(radius: 80)
+
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .opacity(0.55)
+
+            Color.black.opacity(0.18)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+private func callerInitials(for title: String) -> String {
+    let words = title.split(separator: " ").prefix(2)
+    let letters = words.compactMap { $0.first }.map { String($0).uppercased() }.joined()
+    if !letters.isEmpty && letters.rangeOfCharacter(from: .letters) != nil {
+        return letters
+    }
+    return "#"
+}
+
+struct IosIncomingCallScreen: View {
+    @ObservedObject var client: ActorClient
+
+    private var callerTitle: String {
+        client.contactName(for: client.activeNumber) ?? (client.activeNumber.isEmpty ? "Unknown Caller" : client.activeNumber)
+    }
+
+    var body: some View {
+        ZStack {
+            GlassCallBackground()
+
+            VStack {
+                VStack(spacing: 14) {
+                    Text("SIM \(client.selectedSimSlot + 1) · Incoming Call")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.white.opacity(0.82))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .frame(width: 94, height: 94)
+                        .overlay(
+                            Text(callerInitials(for: callerTitle))
+                                .font(.system(size: 36, weight: .light))
+                                .foregroundColor(.white)
+                        )
+                        .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                        .padding(.top, 6)
+
+                    if let name = client.contactName(for: client.activeNumber) {
+                        Text(name)
+                            .font(.system(size: 38, weight: .regular))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                        Text(client.activeNumber)
+                            .font(.title3)
+                            .foregroundColor(.white.opacity(0.75))
+                    } else {
+                        Text(callerTitle)
+                            .font(.system(size: 38, weight: .regular))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(.top, 68)
+                .padding(.horizontal, 24)
+
+                Spacer()
+
+                HStack(spacing: 72) {
+                    VStack(spacing: 10) {
+                        Button {
+                            client.rejectIncomingCall()
+                        } label: {
+                            Image(systemName: "phone.down.fill")
+                                .font(.system(size: 32))
+                                .foregroundColor(.white)
+                                .frame(width: 82, height: 82)
+                                .background(Color(red: 1.0, green: 0.23, blue: 0.19).opacity(0.92))
+                                .clipShape(Circle())
+                                .shadow(color: Color.red.opacity(0.35), radius: 14, y: 6)
+                        }
+                        Text("Decline")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+
+                    VStack(spacing: 10) {
+                        Button {
+                            client.answerIncomingCall()
+                        } label: {
+                            Image(systemName: "phone.fill")
+                                .font(.system(size: 32))
+                                .foregroundColor(.white)
+                                .frame(width: 82, height: 82)
+                                .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.94))
+                                .clipShape(Circle())
+                                .shadow(color: Color.green.opacity(0.35), radius: 14, y: 6)
+                        }
+                        Text("Accept")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+                }
+                .padding(.bottom, 64)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+struct AndroidSignalBarsView: View {
+    let bars: Int
+    let networkType: String
+    let activeColor: Color
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 3) {
+            if !networkType.isEmpty {
+                Text(networkType)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(bars > 0 ? activeColor : Color.gray.opacity(0.6))
+            }
+            HStack(alignment: .bottom, spacing: 2) {
+                ForEach(1...4, id: \.self) { level in
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(level <= bars ? activeColor : Color.gray.opacity(0.28))
+                        .frame(width: 3, height: CGFloat(4 + level * 3))
+                }
+            }
+            .frame(height: 16, alignment: .bottom)
+        }
+    }
+}
+
+struct IosPairingScreen: View {
+    @ObservedObject var client: ActorClient
+    @State private var passcode = ""
+    @State private var showManualIp = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Connect to Actual Phone")
+                            .font(.title.bold())
+                        Text(client.statusDetail)
+                            .font(.subheadline)
+                            .foregroundColor(client.connectionState == .foundNeedsPasscode ? .green : .secondary)
+                    }
+
+                    if let error = client.errorBanner {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.08))
+                            .cornerRadius(12)
+                    }
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Enter the 6-digit passcode shown on your Actual phone over Wi-Fi or Hotspot. You only need to do this once.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+
+                        TextField("000000", text: $passcode)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.center)
+                            .font(.system(size: 28, weight: .semibold, design: .monospaced))
+                            .padding()
+                            .background(Color(.secondarySystemBackground))
+                            .cornerRadius(14)
+                            .onChange(of: passcode) { newValue in
+                                passcode = String(newValue.filter(\.isNumber).prefix(6))
+                            }
+
+                        Button {
+                            client.submitPasscode(passcode)
+                        } label: {
+                            Text("Bind Phones")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Color(red: 0.20, green: 0.78, blue: 0.35))
+                                .cornerRadius(14)
+                        }
+
+                        Button {
+                            client.startDiscovery()
+                        } label: {
+                            Text("Search Wi-Fi / Hotspot Again")
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(18)
+                    .background(Color(.systemBackground))
+                    .cornerRadius(18)
+                    .shadow(color: .black.opacity(0.05), radius: 8, y: 2)
+
+                    DisclosureGroup("Actual Phone Address (Optional)", isExpanded: $showManualIp) {
+                        VStack(spacing: 10) {
+                            TextField("192.168.43.1", text: $client.manualHostIp)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Connect to Address") {
+                                client.connectWithManualIp(client.manualHostIp)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(.top, 8)
+                    }
+                    .font(.footnote)
+                }
+                .padding(24)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle("Phone")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+struct IosKeypadView: View {
+    @ObservedObject var client: ActorClient
+    @Binding var dialNumber: String
+    var onMessage: (String) -> Void = { _ in }
+
+    @State private var isKeypadExpanded: Bool = true
+
+    private let rows: [[(String, String)]] = [
+        [("1", ""), ("2", "ABC"), ("3", "DEF")],
+        [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
+        [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
+        [("*", ""), ("0", "+"), ("#", "")]
+    ]
+
+    private var t9Matches: [ContactEntry] {
+        let q = dialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !EmergencyGuard.isUssdCode(q) else { return [] }
+        var pool: [ContactEntry] = client.contacts
+        var seen = Set(pool.map { ActorClient.phoneMatchKey($0.phone) })
+        for rec in client.recents {
+            let key = ActorClient.phoneMatchKey(rec.number)
+            if !key.isEmpty && !seen.contains(key) {
+                seen.insert(key)
+                pool.append(ContactEntry(id: "rec-\(key)", name: client.contactName(for: rec.number) ?? rec.number, phone: rec.number))
+            }
+        }
+        return pool.compactMap { entry -> (Int, ContactEntry)? in
+            guard let score = T9SearchHelper.matchScore(query: q, name: entry.name, phone: entry.phone) else { return nil }
+            return (score, entry)
+        }
+        .sorted { a, b in
+            if a.0 != b.0 { return a.0 < b.0 }
+            return a.1.name.localizedCaseInsensitiveCompare(b.1.name) == .orderedAscending
+        }
+        .prefix(20)
+        .map { $0.1 }
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                ForEach(client.simSlots) { sim in
+                    let selected = sim.slotIndex == client.selectedSimSlot
+                    Button {
+                        client.selectSimSlot(sim.slotIndex)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sim.label)
+                                    .font(.caption.bold())
+                                    .foregroundColor(selected ? Color(red: 0.08, green: 0.50, blue: 0.24) : .primary)
+                                Text(sim.carrier)
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                                    .foregroundColor(sim.ready ? .secondary : .gray)
+                            }
+                            Spacer()
+                            AndroidSignalBarsView(
+                                bars: sim.signalBars,
+                                networkType: sim.networkType ?? "",
+                                activeColor: sim.ready ? (selected ? Color(red: 0.20, green: 0.78, blue: 0.35) : .primary) : .gray
+                            )
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(selected ? Color(red: 0.92, green: 0.99, blue: 0.95) : Color(.secondarySystemBackground))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(selected ? Color(red: 0.20, green: 0.78, blue: 0.35) : Color.clear, lineWidth: 1.5)
+                        )
+                        .cornerRadius(12)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+
+            if client.connectionState != .connected {
+                Text(client.statusDetail)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 16)
+            }
+
+            if let error = client.errorBanner {
+                Text(error)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .padding(.horizontal, 16)
+            }
+
+            // Live T9 & number prefix search results (Android-style)
+            if !t9Matches.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(t9Matches) { entry in
+                            HStack(spacing: 10) {
+                                Button {
+                                    dialNumber = entry.phone
+                                    client.placeCall(entry.phone)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(entry.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundColor(.primary)
+                                        Text(entry.phone)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    onMessage(entry.phone)
+                                } label: {
+                                    Image(systemName: "message.fill")
+                                        .font(.caption)
+                                        .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                        .frame(width: 32, height: 32)
+                                        .background(Color(red: 0.92, green: 0.99, blue: 0.95))
+                                        .clipShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Message \(entry.name)")
+
+                                Button {
+                                    client.placeCall(entry.phone)
+                                } label: {
+                                    Image(systemName: "phone.fill")
+                                        .font(.caption)
+                                        .foregroundColor(.white)
+                                        .frame(width: 32, height: 32)
+                                        .background(Color(red: 0.20, green: 0.78, blue: 0.35))
+                                        .clipShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Call \(entry.name)")
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            Divider().padding(.leading, 16)
+                        }
+                    }
+                }
+                .frame(maxHeight: isKeypadExpanded ? 148 : .infinity)
+            } else {
+                Spacer(minLength: 6)
+            }
+
+            if !dialNumber.isEmpty {
+                VStack(spacing: 4) {
+                    if let name = client.contactName(for: dialNumber) {
+                        Text(name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(Color(red: 0.20, green: 0.78, blue: 0.35))
+                    }
+                    HStack(spacing: 10) {
+                        Text(dialNumber)
+                            .font(.system(size: dialNumber.count > 12 ? 26 : 34, weight: .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.5)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .padding(.horizontal, 20)
+
+                    HStack(spacing: 14) {
+                        Text(EmergencyGuard.isUssdCode(dialNumber) ? "USSD code · \(selectedSimLabel)" : "Via \(selectedSimLabel)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        if !EmergencyGuard.isUssdCode(dialNumber) {
+                            Button {
+                                onMessage(dialNumber)
+                            } label: {
+                                Label("Send Message", systemImage: "message.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            } else if isKeypadExpanded {
+                Spacer(minLength: 8)
+            }
+
+            if isKeypadExpanded {
+                VStack(spacing: 12) {
+                    ForEach(0..<rows.count, id: \.self) { rowIdx in
+                        HStack(spacing: 24) {
+                            ForEach(rows[rowIdx], id: \.0) { digit, letters in
+                                Button {
+                                    client.errorBanner = nil
+                                    dialNumber += digit
+                                } label: {
+                                    VStack(spacing: 0) {
+                                        Text(digit)
+                                            .font(.system(size: 32, weight: .regular))
+                                            .foregroundColor(.black)
+                                        if !letters.isEmpty {
+                                            Text(letters)
+                                                .font(.system(size: 10, weight: .bold))
+                                                .tracking(1.4)
+                                                .foregroundColor(Color(.darkGray))
+                                        }
+                                    }
+                                    .frame(width: 78, height: 78)
+                                    .background(Color(red: 0.90, green: 0.90, blue: 0.92))
+                                    .clipShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 24) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isKeypadExpanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: isKeypadExpanded ? "chevron.down.circle.fill" : "circle.grid.3x3.fill")
+                        .font(.system(size: 26))
+                        .foregroundColor(Color(.systemGray))
+                        .frame(width: 78, height: 78)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isKeypadExpanded ? "Collapse keypad" : "Expand keypad")
+
+                Button {
+                    client.placeCall(dialNumber)
+                } label: {
+                    Image(systemName: "phone.fill")
+                        .font(.system(size: 30))
+                        .foregroundColor(.white)
+                        .frame(width: 78, height: 78)
+                        .background(client.canPlaceCalls ? Color(red: 0.20, green: 0.78, blue: 0.35) : Color.gray.opacity(0.45))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(client.connectionState != .connected || !client.isSocketAlive || client.callState != .idle)
+
+                Button {
+                    if !dialNumber.isEmpty {
+                        dialNumber.removeLast()
+                    }
+                } label: {
+                    Image(systemName: "delete.left.fill")
+                        .font(.system(size: 24))
+                        .foregroundColor(Color(.systemGray))
+                        .frame(width: 78, height: 78)
+                }
+                .buttonStyle(.plain)
+                .opacity(dialNumber.isEmpty ? 0.25 : 1.0)
+            }
+            .padding(.top, 2)
+            .padding(.bottom, 14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.white.ignoresSafeArea(edges: .top))
+    }
+
+    private var selectedSimLabel: String {
+        if let sim = client.simSlots.first(where: { $0.slotIndex == client.selectedSimSlot }) {
+            return "\(sim.label) · \(sim.carrier)"
+        }
+        return "SIM \(client.selectedSimSlot + 1)"
+    }
+}
+
+struct IosInCallScreen: View {
+    @ObservedObject var client: ActorClient
+    @State private var showKeypad = false
+    @State private var dtmfDigits = ""
+
+    private let keypadRows: [[String]] = [
+        ["1", "2", "3"],
+        ["4", "5", "6"],
+        ["7", "8", "9"],
+        ["*", "0", "#"]
+    ]
+
+    private var callerTitle: String {
+        client.contactName(for: client.activeNumber) ?? (client.activeNumber.isEmpty ? "Calling..." : client.activeNumber)
+    }
+
+    var body: some View {
+        ZStack {
+            GlassCallBackground()
+
+            VStack {
+                VStack(spacing: 8) {
+                    Text("SIM \(client.selectedSimSlot + 1)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.82))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+
+                    if let name = client.contactName(for: client.activeNumber) {
+                        Text(name)
+                            .font(.system(size: 36, weight: .regular))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                        Text(client.activeNumber)
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.75))
+                    } else {
+                        Text(callerTitle)
+                            .font(.system(size: 36, weight: .regular))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    Text(statusText)
+                        .font(.system(size: 18, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.82))
+
+                    if let audioNote = client.audioStatusNote, !audioNote.isEmpty {
+                        Text(audioNote)
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white.opacity(0.78))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                            .padding(.top, 4)
+                    }
+                }
+                .padding(.top, 58)
+                .padding(.horizontal, 24)
+
+                Spacer()
+
+                if let waiting = client.waitingNumber, !waiting.isEmpty {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Call Waiting")
+                                .font(.caption2.bold())
+                                .foregroundColor(.white.opacity(0.78))
+                            Text(client.contactName(for: waiting) ?? waiting)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.white)
+                        }
+                        Spacer()
+                        Button("Decline") {
+                            client.rejectWaitingCall()
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.red.opacity(0.85))
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                        Button("Hold & Answer") {
+                            client.swapCalls()
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.green.opacity(0.9))
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                    }
+                    .padding(12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 10)
+                }
+
+                if showKeypad {
+                    VStack(spacing: 12) {
+                        if !dtmfDigits.isEmpty {
+                            Text(dtmfDigits)
+                                .font(.title2.monospaced())
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                                .padding(.bottom, 4)
+                        }
+                        ForEach(keypadRows, id: \.self) { row in
+                            HStack(spacing: 26) {
+                                ForEach(row, id: \.self) { digit in
+                                    Button {
+                                        dtmfDigits.append(digit)
+                                        client.sendDtmf(digit)
+                                    } label: {
+                                        Text(digit)
+                                            .font(.system(size: 28, weight: .regular))
+                                            .foregroundColor(.white)
+                                            .frame(width: 72, height: 72)
+                                            .background(.ultraThinMaterial)
+                                            .clipShape(Circle())
+                                            .overlay(Circle().stroke(Color.white.opacity(0.20), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.bottom, 16)
+                } else {
+                    VStack(spacing: 20) {
+                        HStack(spacing: 30) {
+                            glassCallButton(
+                                systemName: client.muted ? "mic.slash.fill" : "mic.fill",
+                                label: "mute",
+                                isActive: client.muted
+                            ) {
+                                client.toggleMute()
+                            }
+
+                            glassCallButton(
+                                systemName: "circle.grid.3x3.fill",
+                                label: "keypad",
+                                isActive: false
+                            ) {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showKeypad = true
+                                }
+                            }
+
+                            glassCallButton(
+                                systemName: "speaker.wave.3.fill",
+                                label: "speaker",
+                                isActive: client.speakerOn
+                            ) {
+                                client.toggleSpeaker()
+                            }
+                        }
+                        HStack(spacing: 30) {
+                            glassCallButton(
+                                systemName: client.isOnHold ? "play.fill" : "pause.fill",
+                                label: client.isOnHold ? "resume" : "hold",
+                                isActive: client.isOnHold
+                            ) {
+                                client.toggleHold()
+                            }
+
+                            glassCallButton(
+                                systemName: client.isRecording ? "record.circle.fill" : "record.circle",
+                                label: client.isRecording ? "recording" : "record",
+                                isActive: client.isRecording
+                            ) {
+                                client.toggleRecording()
+                            }
+
+                            glassCallButton(
+                                systemName: "arrow.triangle.swap",
+                                label: "swap",
+                                isActive: false
+                            ) {
+                                client.swapCalls()
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                }
+
+                Spacer()
+
+                HStack(spacing: 48) {
+                    if showKeypad {
+                        Color.clear.frame(width: 64, height: 64)
+                    }
+
+                    Button {
+                        client.hangupCall(bypassDebounce: true)
+                    } label: {
+                        Image(systemName: "phone.down.fill")
+                            .font(.system(size: 32))
+                            .foregroundColor(.white)
+                            .frame(width: 82, height: 82)
+                            .background(Color(red: 1.0, green: 0.23, blue: 0.19).opacity(0.94))
+                            .clipShape(Circle())
+                            .shadow(color: Color.red.opacity(0.35), radius: 14, y: 6)
+                    }
+
+                    if showKeypad {
+                        Button("Hide") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showKeypad = false
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 64, height: 64)
+                    }
+                }
+                .padding(.bottom, 54)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func glassCallButton(systemName: String, label: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        VStack(spacing: 8) {
+            Button(action: action) {
+                Image(systemName: systemName)
+                    .font(.system(size: 26))
+                    .foregroundColor(isActive ? .black : .white)
+                    .frame(width: 76, height: 76)
+                    .background(isActive ? AnyShapeStyle(Color.white.opacity(0.92)) : AnyShapeStyle(.ultraThinMaterial))
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(isActive ? 0.5 : 0.22), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundColor(.white.opacity(0.9))
+        }
+    }
+
+    private var statusText: String {
+        switch client.callState {
+        case .dialing:
+            return "calling..."
+        case .ringing:
+            return "ringing..."
+        case .active:
+            if client.isOnHold { return "on hold" }
+            let mins = client.callDurationSec / 60
+            let secs = client.callDurationSec % 60
+            let prefix = client.isRecording ? "REC · " : ""
+            return "\(prefix)\(String(format: "%02d:%02d", mins, secs))"
+        default:
+            return "call ended"
+        }
+    }
+}
+
+struct IosRecentsView: View {
+    @ObservedObject var client: ActorClient
+    let onRedial: (String, Int) -> Void
+    @State private var filterMode: Int = 0 // 0 = All, 1 = Missed
+
+    private var displayedRecents: [RecentCallEntry] {
+        if filterMode == 1 {
+            return client.recents.filter { $0.callType == "missed" || $0.callType == "rejected" }
+        }
+        return client.recents
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("Filter", selection: $filterMode) {
+                    Text("All").tag(0)
+                    Text("Missed").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+
+                List {
+                    if displayedRecents.isEmpty {
+                        Text(filterMode == 1 ? "No Missed Calls" : "No Recent Calls")
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(displayedRecents) { entry in
+                            let isMissed = entry.callType == "missed" || entry.callType == "rejected"
+                            Button {
+                                onRedial(entry.number, entry.simSlot)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: iconName(for: entry.callType))
+                                        .font(.caption.bold())
+                                        .foregroundColor(isMissed ? .red : .secondary)
+                                        .frame(width: 18)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(client.contactName(for: entry.number) ?? entry.number)
+                                            .font(.headline)
+                                            .foregroundColor(isMissed ? .red : .primary)
+                                        Text("\(labelFor(entry.callType)) · SIM \(entry.simSlot + 1) · \(entry.durationSec)s · \(entry.timestamp)")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "phone.fill")
+                                        .foregroundColor(Color(red: 0.20, green: 0.78, blue: 0.35))
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+            }
+            .navigationTitle("Recents")
+            .onAppear {
+                client.markRecentsSeen()
+                client.syncCallLog()
+            }
+        }
+    }
+
+    private func iconName(for type: String?) -> String {
+        switch type {
+        case "incoming": return "phone.arrow.down.left.fill"
+        case "missed", "rejected": return "phone.down.fill"
+        default: return "phone.arrow.up.right.fill"
+        }
+    }
+
+    private func labelFor(_ type: String?) -> String {
+        switch type {
+        case "incoming": return "Incoming"
+        case "missed": return "Missed"
+        case "rejected": return "Declined"
+        default: return "Outgoing"
+        }
+    }
+}
+
+struct IosContactsView: View {
+    @ObservedObject var client: ActorClient
+    let onCall: (String) -> Void
+    let onMessage: (String) -> Void
+
+    @State private var searchText = ""
+    @State private var showAddSheet = false
+    @State private var newName = ""
+    @State private var newPhone = ""
+
+    private var filteredContacts: [ContactEntry] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return client.contacts }
+        return client.contacts.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.phone.contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("All Contacts (\(filteredContacts.count))") {
+                    if filteredContacts.isEmpty {
+                        Text("No contacts yet. Tap + above or open Settings → Contacts to sync or import.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(filteredContacts) { contact in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(contact.name)
+                                        .font(.headline)
+                                    Text(contact.phone)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Button {
+                                    onMessage(contact.phone)
+                                } label: {
+                                    Image(systemName: "message.fill")
+                                        .foregroundColor(.blue)
+                                        .padding(8)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    onCall(contact.phone)
+                                } label: {
+                                    Image(systemName: "phone.fill")
+                                        .foregroundColor(Color(red: 0.20, green: 0.78, blue: 0.35))
+                                        .padding(8)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "Search Contacts")
+            .navigationTitle("Contacts")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        showAddSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+            }
+            .sheet(isPresented: $showAddSheet) {
+                NavigationStack {
+                    Form {
+                        TextField("Full Name", text: $newName)
+                        TextField("Phone Number", text: $newPhone)
+                            .keyboardType(.phonePad)
+                    }
+                    .navigationTitle("New Contact")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") { showAddSheet = false }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Save") {
+                                client.addContact(name: newName, phone: newPhone)
+                                newName = ""
+                                newPhone = ""
+                                showAddSheet = false
+                            }
+                            .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || newPhone.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SmsThread: Identifiable {
+    let id: String
+    let address: String
+    let latest: SmsMessageEntry
+    let hasFailed: Bool
+}
+
+struct IosMessagesView: View {
+    @ObservedObject var client: ActorClient
+    @Binding var openAddress: String?
+
+    @State private var searchText = ""
+    @State private var showOtpOnly = false
+    @State private var copiedOtpId: String? = nil
+    @State private var navPath: [String] = []
+
+    private var allThreads: [SmsThread] {
+        var latestByKey: [String: SmsMessageEntry] = [:]
+        var failedByKey: [String: Bool] = [:]
+        for msg in client.smsMessages {
+            let match = ActorClient.phoneMatchKey(msg.address)
+            let key = match.isEmpty ? msg.address : match
+            if msg.status == "failed" { failedByKey[key] = true }
+            if let existing = latestByKey[key] {
+                if msg.timestamp >= existing.timestamp {
+                    latestByKey[key] = msg
+                }
+            } else {
+                latestByKey[key] = msg
+            }
+        }
+        return latestByKey
+            .sorted { $0.value.timestamp > $1.value.timestamp }
+            .map { SmsThread(id: $0.key, address: $0.value.address, latest: $0.value, hasFailed: failedByKey[$0.key] ?? false) }
+    }
+
+    private func threadContainsOtp(_ thread: SmsThread) -> Bool {
+        client.smsMessages.contains { msg in
+            let key = ActorClient.phoneMatchKey(msg.address)
+            let matchesThread = key.isEmpty ? (msg.address == thread.address) : (key == thread.id)
+            return matchesThread && msg.direction != "out" && OtpExtractor.extractCode(from: msg.body, sender: msg.address) != nil
+        }
+    }
+
+    private var filteredThreads: [SmsThread] {
+        let base = showOtpOnly ? allThreads.filter { threadContainsOtp($0) } : allThreads
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return base }
+        return base.filter { thread in
+            let name = client.contactName(for: thread.address) ?? ""
+            if thread.address.localizedCaseInsensitiveContains(q) || name.localizedCaseInsensitiveContains(q) {
+                return true
+            }
+            return client.smsMessages.contains { msg in
+                let key = ActorClient.phoneMatchKey(msg.address)
+                let matchesThread = key.isEmpty ? (msg.address == thread.address) : (key == thread.id)
+                return matchesThread && msg.body.localizedCaseInsensitiveContains(q)
+            }
+        }
+    }
+
+    private func applyPendingNavigation() {
+        if client.requestedOtpFilter {
+            showOtpOnly = true
+            client.requestedOtpFilter = false
+        }
+        if client.requestedCompose {
+            let target = (client.requestedThreadAddress ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            client.requestedCompose = false
+            client.requestedThreadAddress = nil
+            navPath = [target.isEmpty ? "__NEW__" : target]
+        } else if let target = client.requestedThreadAddress, !target.isEmpty {
+            client.requestedThreadAddress = nil
+            navPath = [target]
+        }
+    }
+
+    var body: some View {
+        NavigationStack(path: $navPath) {
+            VStack(spacing: 0) {
+                if let otp = client.latestOtp {
+                    HStack(spacing: 10) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.title3)
+                            .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text("\(otp.brand) OTP")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text(otp.code)
+                                    .font(.subheadline.monospacedDigit().bold())
+                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                            }
+                            Text(copiedOtpId == otp.id || otp.copiedAutomatically ? "Copied to clipboard — ready to paste" : "Tap Copy to paste into your banking app")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button(copiedOtpId == otp.id ? "Copied" : "Copy") {
+                            client.copyOtp(otp.code)
+                            copiedOtpId = otp.id
+                        }
+                        .font(.caption.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.12, green: 0.75, blue: 0.30))
+                        Button {
+                            client.dismissLatestOtp()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.bold())
+                                .foregroundColor(.secondary)
+                                .padding(4)
+                        }
+                        .accessibilityLabel("Dismiss OTP banner")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color(red: 0.92, green: 0.99, blue: 0.94))
+                }
+                List {
+                    if filteredThreads.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(showOtpOnly ? "No Verification Codes" : (searchText.isEmpty ? "No Synced Messages" : "No Matching Messages"))
+                                .font(.headline)
+                            Text(showOtpOnly ? "Incoming JazzCash, Easypaisa, and banking OTPs will appear here." : (searchText.isEmpty ? "All sent and received texts sync automatically from your Actual phone." : "Try another name, phone number, or word."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    } else {
+                        ForEach(filteredThreads) { thread in
+                            let hasLatestOtp = thread.latest.direction != "out" && OtpExtractor.extractCode(from: thread.latest.body, sender: thread.latest.address) != nil
+                            NavigationLink(value: thread.address) {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Circle()
+                                        .fill(thread.hasFailed ? Color.red.opacity(0.16) : Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
+                                        .frame(width: 40, height: 40)
+                                        .overlay(
+                                            Image(systemName: thread.hasFailed ? "exclamationmark" : (hasLatestOtp ? "key.fill" : (thread.latest.direction == "out" ? "arrow.up.right" : "arrow.down.left")))
+                                                .font(.caption.bold())
+                                                .foregroundColor(thread.hasFailed ? .red : Color(red: 0.08, green: 0.50, blue: 0.24))
+                                        )
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack {
+                                            Text(client.contactName(for: thread.address) ?? thread.address)
+                                                .font(.headline)
+                                                .lineLimit(1)
+                                            if hasLatestOtp {
+                                                Text("OTP")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
+                                                    .cornerRadius(4)
+                                            }
+                                            Spacer()
+                                            Text("SIM \(thread.latest.simSlot + 1)")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        Text("\(thread.latest.direction == "out" ? "You: " : "")\(thread.latest.body)")
+                                            .font(.subheadline)
+                                            .foregroundColor(thread.hasFailed ? .red : .secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+
+                // Persistent bottom search bar (iOS Messages style)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField("Search number, contact, or message", text: $searchText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color(.secondarySystemBackground))
+                .cornerRadius(12)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.systemBackground))
+            }
+            .navigationTitle("Messages")
+            .navigationDestination(for: String.self) { address in
+                IosSmsThreadView(client: client, address: address)
+            }
+            .onAppear {
+                client.markMessagesRead()
+                client.syncMessages()
+                applyPendingNavigation()
+            }
+            .onChange(of: client.requestedCompose) { next in
+                if next {
+                    applyPendingNavigation()
+                }
+            }
+            .onChange(of: client.requestedOtpFilter) { next in
+                if next {
+                    applyPendingNavigation()
+                }
+            }
+            .onChange(of: client.requestedThreadAddress) { next in
+                if next != nil {
+                    applyPendingNavigation()
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Menu {
+                        Button {
+                            showOtpOnly = false
+                        } label: {
+                            Label("All Messages", systemImage: showOtpOnly ? "tray" : "checkmark")
+                        }
+                        Button {
+                            showOtpOnly = true
+                        } label: {
+                            Label("Verification Codes", systemImage: showOtpOnly ? "checkmark" : "lock.shield")
+                        }
+                    } label: {
+                        Image(systemName: showOtpOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                    }
+                    .accessibilityLabel("Filter messages")
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        navPath = ["__NEW__"]
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    .accessibilityLabel("New Message")
+                }
+            }
+            .onChange(of: openAddress) { next in
+                if let next, !next.isEmpty {
+                    navPath = [next]
+                    openAddress = nil
+                }
+            }
+        }
+    }
+}
+
+struct IosSmsThreadView: View {
+    @ObservedObject var client: ActorClient
+    let address: String
+    @State private var draft = ""
+    @State private var recipientInput = ""
+    @State private var resolvedAddress: String? = nil
+    @State private var messageSimSlot: Int = 0
+    @State private var didInitSim: Bool = false
+    @State private var copiedMsgId: String? = nil
+
+    private var isNewCompose: Bool {
+        address == "__NEW__" && resolvedAddress == nil
+    }
+
+    private var activeAddress: String {
+        if let resolvedAddress, !resolvedAddress.isEmpty { return resolvedAddress }
+        return address == "__NEW__" ? recipientInput : address
+    }
+
+    private var isDialable: Bool {
+        let a = activeAddress
+        return a.filter(\.isNumber).count >= 3 && !a.contains(where: { $0.isLetter })
+    }
+
+    private var threadMessages: [SmsMessageEntry] {
+        if isNewCompose { return [] }
+        let key = ActorClient.phoneMatchKey(activeAddress)
+        return client.smsMessages.filter {
+            if key.isEmpty { return $0.address == activeAddress }
+            return ActorClient.phoneMatchKey($0.address) == key
+        }
+    }
+
+    private var recipientSuggestions: [ContactEntry] {
+        let q = recipientInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pool = client.contacts
+        if q.isEmpty { return Array(pool.prefix(12)) }
+        return pool.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.phone.localizedCaseInsensitiveContains(q)
+        }.prefix(12).map { $0 }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if isNewCompose {
+                HStack(spacing: 8) {
+                    Text("To:")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.secondary)
+                    TextField("Name or phone number", text: $recipientInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color(.secondarySystemBackground))
+                Divider()
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        if isNewCompose && !recipientSuggestions.isEmpty && recipientInput.trimmingCharacters(in: .whitespaces).count < 11 {
+                            ForEach(recipientSuggestions) { entry in
+                                Button {
+                                    recipientInput = entry.phone
+                                    resolvedAddress = entry.phone
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundColor(.primary)
+                                            Text(entry.phone)
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.vertical, 6)
+                                }
+                                .buttonStyle(.plain)
+                                Divider()
+                            }
+                        }
+
+                        ForEach(threadMessages) { msg in
+                            let isFailed = msg.status == "failed"
+                            let isSending = msg.status == "sending"
+                            let isDelivered = msg.status == "delivered"
+                            let otpCode = msg.direction != "out" ? OtpExtractor.extractCode(from: msg.body, sender: msg.address) : nil
+                            HStack {
+                                if msg.direction == "out" { Spacer(minLength: 48) }
+                                VStack(alignment: msg.direction == "out" ? .trailing : .leading, spacing: 4) {
+                                    Text(msg.body)
+                                        .font(.body)
+                                        .foregroundColor(msg.direction == "out" ? .white : .primary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
+                                        .background(
+                                            msg.direction == "out"
+                                                ? (isFailed ? Color.red : Color(red: 0.20, green: 0.78, blue: 0.35))
+                                                : Color(.secondarySystemBackground)
+                                        )
+                                        .cornerRadius(18)
+                                        .contextMenu {
+                                            Button(role: .destructive) {
+                                                client.deleteSms(msg)
+                                            } label: {
+                                                Label("Delete Message", systemImage: "trash")
+                                            }
+                                        }
+
+                                    if let code = otpCode {
+                                        Button {
+                                            client.copyOtp(code)
+                                            copiedMsgId = msg.id
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                                if copiedMsgId == msg.id { copiedMsgId = nil }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: copiedMsgId == msg.id ? "checkmark.circle.fill" : "doc.on.doc")
+                                                    .font(.caption2.bold())
+                                                Text(copiedMsgId == msg.id ? "Copied \(code)" : "Copy Code: \(code)")
+                                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                            }
+                                            .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.14))
+                                            .cornerRadius(12)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+
+                                    HStack(spacing: 6) {
+                                        if isFailed {
+                                            Text(msg.error ?? "Not Delivered")
+                                                .font(.caption2)
+                                                .foregroundColor(.red)
+                                            Button("Retry") {
+                                                client.retrySms(msg)
+                                            }
+                                            .font(.caption2.bold())
+                                            .foregroundColor(.red)
+                                        } else {
+                                            let label = msg.direction == "out"
+                                                ? (isSending ? "Sending..." : (isDelivered ? "Delivered ✓✓" : "Sent ✓"))
+                                                : "Received"
+                                            Text("\(label) · SIM \(msg.simSlot + 1)")
+                                                .font(.caption2)
+                                                .foregroundColor(isDelivered ? Color(red: 0.08, green: 0.50, blue: 0.24) : .secondary)
+                                        }
+                                    }
+                                }
+                                if msg.direction != "out" { Spacer(minLength: 48) }
+                            }
+                            .id(msg.id)
+                        }
+                    }
+                    .padding(14)
+                }
+                .onAppear {
+                    if !didInitSim {
+                        messageSimSlot = client.selectedSimSlot
+                        didInitSim = true
+                    }
+                    if !isNewCompose {
+                        let key = ActorClient.phoneMatchKey(activeAddress)
+                        client.activeThreadKey = key.isEmpty ? activeAddress : key
+                        client.markThreadRead(address: activeAddress)
+                    }
+                    if let last = threadMessages.last {
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+                .onDisappear {
+                    let key = ActorClient.phoneMatchKey(activeAddress)
+                    let resolved = key.isEmpty ? activeAddress : key
+                    if client.activeThreadKey == resolved {
+                        client.activeThreadKey = nil
+                    }
+                }
+                .onChange(of: threadMessages.count) { _ in
+                    if let last = threadMessages.last {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                // In-chat SIM selector on the LEFT side of the message box
+                Menu {
+                    ForEach(client.simSlots) { sim in
+                        Button {
+                            messageSimSlot = sim.slotIndex
+                        } label: {
+                            Label("\(sim.label) · \(sim.carrier)", systemImage: messageSimSlot == sim.slotIndex ? "checkmark" : "simcard")
+                        }
+                    }
+                } label: {
+                    Text("SIM \(messageSimSlot + 1)")
+                        .font(.caption.bold())
+                        .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color(red: 0.92, green: 0.99, blue: 0.95))
+                        .cornerRadius(14)
+                }
+                .accessibilityLabel("Select SIM card for message")
+
+                TextField("Message", text: $draft)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(20)
+
+                Button {
+                    let target = activeAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleaned = EmergencyGuard.sanitize(target)
+                    guard !cleaned.isEmpty, !draft.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                    let body = draft
+                    draft = ""
+                    if resolvedAddress == nil && address == "__NEW__" {
+                        resolvedAddress = cleaned
+                    }
+                    client.sendSms(to: cleaned, body: body, simSlot: messageSimSlot)
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 32))
+                        .foregroundColor(Color(red: 0.20, green: 0.78, blue: 0.35))
+                }
+                .disabled(EmergencyGuard.sanitize(activeAddress).isEmpty || draft.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(.systemBackground))
+        }
+        .navigationTitle(isNewCompose ? "New Message" : (client.contactName(for: activeAddress) ?? activeAddress))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !isNewCompose {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    if isDialable {
+                        Button {
+                            client.placeCall(activeAddress)
+                        } label: {
+                            Image(systemName: "phone.fill")
+                        }
+                        .disabled(!client.canPlaceCalls)
+                    }
+                    Menu {
+                        let blocked = client.isBlocked(activeAddress)
+                        Button(role: blocked ? nil : .destructive) {
+                            if blocked {
+                                client.unblockNumber(activeAddress)
+                            } else {
+                                client.blockNumber(activeAddress)
+                            }
+                        } label: {
+                            Label(blocked ? "Unblock Sender" : "Block Spam Sender", systemImage: blocked ? "checkmark.shield" : "hand.raised.fill")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct IosSettingsView: View {
+    @ObservedObject var client: ActorClient
+    @State private var showRingtoneImporter: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Paired Actual Phone") {
+                    Text(client.connectionState == .connected ? "Connected and ready for calls & messages." : client.statusDetail)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+
+                    Button("Check Connection") {
+                        client.startDiscovery()
+                    }
+
+                    Button("Unpair & Enter Different Passcode", role: .destructive) {
+                        client.unpairPhones()
+                    }
+                }
+
+                Section(header: Text("Contacts"), footer: Text("Contacts sync once automatically when you first pair. Tap \"Update Contacts\" anytime to add new contacts from your Actual phone without overwriting saved ones.")) {
+                    Button {
+                        client.importFromActualPhone()
+                    } label: {
+                        Label("Update Contacts from Actual Phone", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Button {
+                        client.importFromiPhoneContacts()
+                    } label: {
+                        Label("Import from iPhone Contacts", systemImage: "person.badge.plus")
+                    }
+                    Text(client.contactStatusMessage ?? "\(client.contacts.count) contacts saved.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Section(header: Text("Lock Screen & Call Audio"), footer: Text("CallKit shows the native full-screen iPhone call screen with your default ringtone even while locked. Keep Connection Awake keeps the local Wi-Fi link active while locked (pauses during calls and mixes silently with media). If the iPhone is unreachable for 2 seconds, your Actual Android phone rings normally.")) {
+                    Toggle("Native iPhone Call Screen (CallKit)", isOn: Binding(
+                        get: { client.callKitEnabled },
+                        set: { client.toggleCallKit($0) }
+                    ))
+                    Toggle("Keep Connection Awake While Locked", isOn: Binding(
+                        get: { client.keepAliveWhileLocked },
+                        set: { client.toggleKeepAliveWhileLocked($0) }
+                    ))
+                    Button("Enable Notifications (Messages & Calls)") {
+                        client.requestNotificationPermission()
+                    }
+                    Toggle("Reduce Voice Echo", isOn: Binding(
+                        get: { client.aecEnabled },
+                        set: { client.toggleAec($0) }
+                    ))
+                    Toggle("Call Vibrations (Haptics)", isOn: Binding(
+                        get: { client.callHapticsEnabled },
+                        set: { client.toggleCallHaptics($0) }
+                    ))
+                }
+
+                Section(header: Text("Ringtones & Vibrations"), footer: Text("Custom audio files (WAV, M4A, MP3, CAF) are automatically converted and trimmed to 28 seconds so they play cleanly on the iPhone Lock Screen, CallKit, and alerts.")) {
+                    Picker("Call Ringtone", selection: Binding(
+                        get: { client.ringtonePreset },
+                        set: { client.setRingtonePreset($0) }
+                    )) {
+                        ForEach(RingtonePreset.allCases) { preset in
+                            if preset != .custom || client.customRingtoneFileName != nil {
+                                Text(preset == .custom ? (client.customRingtoneDisplayName ?? preset.label) : preset.label)
+                                    .tag(preset)
+                            }
+                        }
+                    }
+                    HStack {
+                        Button {
+                            client.togglePreviewRingtone()
+                        } label: {
+                            Label(
+                                client.isPreviewingRingtone ? "Stop Preview" : "Preview Ringtone",
+                                systemImage: client.isPreviewingRingtone ? "stop.circle.fill" : "play.circle.fill"
+                            )
+                        }
+                        Spacer()
+                        Button {
+                            showRingtoneImporter = true
+                        } label: {
+                            Label("Import Audio...", systemImage: "square.and.arrow.down")
+                        }
+                    }
+                    if let customName = client.customRingtoneDisplayName {
+                        HStack {
+                            Text("Custom: \(customName)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button("Remove", role: .destructive) {
+                                client.removeCustomRingtone()
+                            }
+                            .font(.caption)
+                        }
+                    }
+                    Toggle("Vibrate for Incoming Call", isOn: Binding(
+                        get: { client.vibrateForIncomingCall },
+                        set: { client.toggleVibrateForIncomingCall($0) }
+                    ))
+                    if client.vibrateForIncomingCall {
+                        Picker("Vibration Pattern", selection: Binding(
+                            get: { client.incomingVibratePattern },
+                            set: { client.setIncomingVibratePattern($0) }
+                        )) {
+                            ForEach(IncomingVibratePattern.allCases) { pattern in
+                                Text(pattern.label).tag(pattern)
+                            }
+                        }
+                        Button {
+                            client.previewIncomingVibrate()
+                        } label: {
+                            Label("Test Vibration", systemImage: "waveform.path")
+                        }
+                    }
+                    Picker("Message Tone", selection: Binding(
+                        get: { client.smsTonePreset },
+                        set: { client.setSmsTonePreset($0) }
+                    )) {
+                        ForEach(SmsTonePreset.allCases) { tone in
+                            Text(tone.label).tag(tone)
+                        }
+                    }
+                    Toggle("Vibrate for Messages", isOn: Binding(
+                        get: { client.vibrateForIncomingSms },
+                        set: { client.toggleVibrateForIncomingSms($0) }
+                    ))
+                    if let soundMsg = client.soundStatusMessage {
+                        Text(soundMsg)
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
+                }
+
+                Section(header: Text("Banking & App OTPs"), footer: Text("iOS restricts the native \"From Messages\" keyboard bar strictly to Apple's system SMS app. With Auto-Copy enabled, incoming JazzCash, Easypaisa, and banking OTPs are copied immediately so you can paste them in one tap—or tap \"Copy Code\" right on the notification.")) {
+                    Toggle("Auto-Copy Banking OTPs", isOn: Binding(
+                        get: { client.autoCopyOtp },
+                        set: { client.toggleAutoCopyOtp($0) }
+                    ))
+                }
+
+                Section(header: Text("Messages Icon, Widget & Counter"), footer: Text("To add the live Messages widget: touch and hold your Home Screen, tap + → Phone, and choose the Small or Medium widget (or Lock Screen counter). For a separate green Messages icon via Apple Shortcuts, copy the link below and use \"Open URL\" → \"Add to Home Screen\".")) {
+                    Picker("App Icon Badge", selection: Binding(
+                        get: { client.badgeMode },
+                        set: { client.setBadgeMode($0) }
+                    )) {
+                        ForEach(AppBadgeMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    Button("Copy Messages Shortcut Link") {
+                        UIPasteboard.general.string = "simplecallphone://messages"
+                        client.configStatusMessage = "Copied simplecallphone://messages"
+                    }
+                    Button("Copy New Message Shortcut Link") {
+                        UIPasteboard.general.string = "simplecallphone://compose"
+                        client.configStatusMessage = "Copied simplecallphone://compose"
+                    }
+                }
+
+                Section(header: Text("Remembered Device & Config"), footer: Text("Both phones automatically save every Wi-Fi and Hotspot address once connected for instant reconnection.")) {
+                    LabeledContent("Paired Device", value: client.peerDeviceName)
+                    if !client.knownHostAddresses.isEmpty {
+                        ForEach(client.knownHostAddresses, id: \.self) { addr in
+                            Text(addr)
+                                .font(.caption.monospaced())
+                                .foregroundColor(.secondary)
+                        }
+                    } else {
+                        Text("No saved addresses yet — connect once to remember automatically.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Button("Copy Saved Peer Config") {
+                        UIPasteboard.general.string = client.exportPeerConfigJson()
+                        client.configStatusMessage = "Copied config to clipboard."
+                    }
+                    Button("Import Peer Config from Clipboard") {
+                        let pasted = UIPasteboard.general.string ?? ""
+                        client.importPeerConfigJson(pasted)
+                    }
+                    if let note = client.configStatusMessage {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
+                }
+
+                Section("Call Recordings") {
+                    Button("Refresh Recordings") {
+                        client.refreshRecordings()
+                    }
+                    if client.recordings.isEmpty {
+                        Text("No recordings saved yet. Tap Record during a call.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(client.recordings) { rec in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(client.contactName(for: rec.number) ?? rec.number)
+                                        .font(.subheadline.weight(.medium))
+                                    Text("\(rec.durationSec)s · \(max(1, rec.sizeBytes / 1024)) KB")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    client.deleteRecording(rec.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Blocked Spam Numbers") {
+                    if client.blockedNumbers.isEmpty {
+                        Text("No blocked numbers.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(client.blockedNumbers, id: \.self) { num in
+                            HStack {
+                                Text(num)
+                                    .font(.subheadline)
+                                Spacer()
+                                Button("Unblock") {
+                                    client.unblockNumber(num)
+                                }
+                                .font(.caption.bold())
+                            }
+                        }
+                    }
+                }
+
+                Section("About & Security") {
+                    LabeledContent("App Name", value: "Phone")
+                    LabeledContent("Version", value: "2.0.3")
+                    LabeledContent("Voice Codec", value: client.activeAudioCodec == "adpcm" ? "IMA ADPCM (4:1 Compressed)" : "PCM 16 kHz")
+                    LabeledContent("Security", value: client.securityHardened ? "AES-GCM + Replay & PIN Guard" : "Standard")
+                    LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
+                }
+            }
+            .navigationTitle("Settings")
+            .fileImporter(
+                isPresented: $showRingtoneImporter,
+                allowedContentTypes: [.audio],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let first = urls.first {
+                        client.importCustomRingtone(from: first)
+                    }
+                case .failure(let error):
+                    client.soundStatusMessage = "Could not open file: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+}
