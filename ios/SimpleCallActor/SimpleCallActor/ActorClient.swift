@@ -106,7 +106,7 @@ final class ActorClient: ObservableObject {
     @Published var isRingerSilenced: Bool = false
     @Published var recordings: [CallRecordingEntry] = []
     @Published var blockedNumbers: [String] = []
-    @Published var activeAudioCodec: String = "adpcm"
+    @Published var activeAudioCodec: String = "opus"
     @Published var securityHardened: Bool = true
 
     var isInCall: Bool {

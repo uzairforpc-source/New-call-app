@@ -104,5 +104,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.java.websocket)
     implementation(libs.zxing.core)
+    implementation(libs.concentus)
     testImplementation(libs.junit)
 }

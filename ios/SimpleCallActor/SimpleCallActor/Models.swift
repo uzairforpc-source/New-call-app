@@ -1,5 +1,8 @@
 import Foundation
 import CryptoKit
+#if canImport(Copus)
+import Copus
+#endif
 
 enum ActorConstants {
     static let wsPort: UInt16 = 47800
@@ -482,18 +485,172 @@ enum EmergencyGuard {
     }
 }
 
+final class OpusCodec {
+    private let sampleRate: Int32
+    private let channels: Int32
+    private let frameSamples: Int32
+    private let encLock = NSLock()
+    private let decLock = NSLock()
+
+    #if canImport(Copus)
+    private var encoder: OpaquePointer?
+    private var decoder: OpaquePointer?
+    private var encPcm: [Int16]
+    private var encOut: [UInt8]
+    private var decPcm: [Int16]
+    #endif
+
+    init(
+        sampleRate: Int32 = Int32(ActorConstants.sampleRate),
+        channels: Int32 = 1,
+        frameSamples: Int32 = Int32(ActorConstants.samplesPerFrame)
+    ) {
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.frameSamples = frameSamples
+        #if canImport(Copus)
+        self.encPcm = [Int16](repeating: 0, count: Int(frameSamples * channels))
+        self.encOut = [UInt8](repeating: 0, count: 1275)
+        self.decPcm = [Int16](repeating: 0, count: 960 * Int(channels))
+
+        var encErr: Int32 = 0
+        self.encoder = opus_encoder_create(sampleRate, channels, Int32(OPUS_APPLICATION_VOIP), &encErr)
+        if encErr != Int32(OPUS_OK), let ptr = self.encoder {
+            opus_encoder_destroy(ptr)
+            self.encoder = nil
+        }
+
+        var decErr: Int32 = 0
+        self.decoder = opus_decoder_create(sampleRate, channels, &decErr)
+        if decErr != Int32(OPUS_OK), let ptr = self.decoder {
+            opus_decoder_destroy(ptr)
+            self.decoder = nil
+        }
+        #endif
+    }
+
+    deinit {
+        #if canImport(Copus)
+        if let enc = encoder {
+            opus_encoder_destroy(enc)
+        }
+        if let dec = decoder {
+            opus_decoder_destroy(dec)
+        }
+        #endif
+    }
+
+    func encode(_ pcmLe: Data) -> Data? {
+        #if canImport(Copus)
+        let sampleCount = Int(frameSamples * channels)
+        guard pcmLe.count == sampleCount * 2 else { return nil }
+
+        encLock.lock()
+        defer { encLock.unlock() }
+        guard let enc = encoder else { return nil }
+
+        // Explicit byte-level LE read avoids any unaligned pointer cast on Data slices
+        pcmLe.withUnsafeBytes { rawBuf in
+            for i in 0..<sampleCount {
+                let lo = UInt16(rawBuf[i * 2])
+                let hi = UInt16(rawBuf[i * 2 + 1]) << 8
+                encPcm[i] = Int16(bitPattern: hi | lo)
+            }
+        }
+
+        let encodedBytes: Int32 = encPcm.withUnsafeBufferPointer { pcmPtr in
+            encOut.withUnsafeMutableBufferPointer { outPtr in
+                guard let inBase = pcmPtr.baseAddress, let outBase = outPtr.baseAddress else { return -1 }
+                return opus_encode(enc, inBase, frameSamples, outBase, Int32(outPtr.count))
+            }
+        }
+        guard encodedBytes > 0 else { return nil }
+        return Data(encOut[0..<Int(encodedBytes)])
+        #else
+        return nil
+        #endif
+    }
+
+    func decode(_ opusPacket: Data) -> Data {
+        #if canImport(Copus)
+        guard !opusPacket.isEmpty else { return Data() }
+
+        decLock.lock()
+        defer { decLock.unlock() }
+        guard let dec = decoder else { return Data() }
+
+        let maxFrameSize = Int32(decPcm.count) / channels
+        let decodedSamples: Int32 = opusPacket.withUnsafeBytes { rawBuf in
+            let inBuf = rawBuf.bindMemory(to: UInt8.self)
+            return decPcm.withUnsafeMutableBufferPointer { outPtr in
+                guard let inBase = inBuf.baseAddress, let outBase = outPtr.baseAddress else { return -1 }
+                return opus_decode(dec, inBase, Int32(inBuf.count), outBase, maxFrameSize, 0)
+            }
+        }
+        guard decodedSamples > 0 else { return Data() }
+
+        let totalShorts = Int(decodedSamples * channels)
+        var out = [UInt8](repeating: 0, count: totalShorts * 2)
+        for i in 0..<totalShorts {
+            let bits = UInt16(bitPattern: decPcm[i])
+            out[i * 2] = UInt8(bits & 0xFF)
+            out[i * 2 + 1] = UInt8((bits >> 8) & 0xFF)
+        }
+        return Data(out)
+        #else
+        return Data()
+        #endif
+    }
+
+    func reset() {
+        #if canImport(Copus)
+        encLock.lock()
+        if let enc = encoder {
+            _ = opus_encoder_init(enc, sampleRate, channels, Int32(OPUS_APPLICATION_VOIP))
+        }
+        encLock.unlock()
+
+        decLock.lock()
+        if let dec = decoder {
+            _ = opus_decoder_init(dec, sampleRate, channels)
+        }
+        decLock.unlock()
+        #endif
+    }
+}
+
 final class UdpAudioCipher {
     private let key: SymmetricKey
+    private let opusCodec = OpusCodec()
 
     init(authToken: String) {
         let hash = SHA256.hash(data: Data(authToken.utf8))
         self.key = SymmetricKey(data: hash)
     }
 
-    func encryptFrame(pcmPayload: Data, sequence: UInt32, timestampMs: UInt32, compressAdpcm: Bool = true) -> Data? {
-        let useAdpcm = compressAdpcm && pcmPayload.count >= 4 && (pcmPayload.count % 2 == 0)
-        let wirePayload = useAdpcm ? ImaAdpcmCodec.encode(pcmPayload) : pcmPayload
-        let flags: UInt8 = useAdpcm ? 0x03 : 0x01 // bit 0 = AES-GCM, bit 1 = IMA ADPCM
+    func encryptFrame(
+        pcmPayload: Data,
+        sequence: UInt32,
+        timestampMs: UInt32,
+        compressAdpcm: Bool = true,
+        useOpus: Bool = true
+    ) -> Data? {
+        let canCompress = compressAdpcm && pcmPayload.count >= 4 && (pcmPayload.count % 2 == 0)
+        let opusPayload: Data? = (useOpus && canCompress && pcmPayload.count == ActorConstants.pcmBytesPerFrame)
+            ? opusCodec.encode(pcmPayload)
+            : nil
+        let wirePayload: Data
+        let flags: UInt8
+        if let opusPayload {
+            wirePayload = opusPayload
+            flags = 0x05 // bit 0 = AES-GCM, bit 2 = Opus (RFC 6716)
+        } else if canCompress {
+            wirePayload = ImaAdpcmCodec.encode(pcmPayload)
+            flags = 0x03 // bit 0 = AES-GCM, bit 1 = IMA ADPCM fallback
+        } else {
+            wirePayload = pcmPayload
+            flags = 0x01 // bit 0 = AES-GCM, raw PCM
+        }
 
         var header = Data(capacity: ActorConstants.udpHeaderSize)
         var magicBE = ActorConstants.udpMagic.bigEndian
@@ -548,7 +705,14 @@ final class UdpAudioCipher {
         else {
             return nil
         }
-        let pcm = (flags & 0x02) != 0 ? ImaAdpcmCodec.decode(plaintext, expectedSamples: ActorConstants.samplesPerFrame) : plaintext
+        let pcm: Data
+        if (flags & 0x04) != 0 {
+            pcm = opusCodec.decode(plaintext)
+        } else if (flags & 0x02) != 0 {
+            pcm = ImaAdpcmCodec.decode(plaintext, expectedSamples: ActorConstants.samplesPerFrame)
+        } else {
+            pcm = plaintext
+        }
         guard !pcm.isEmpty else { return nil }
         return (sequence, pcm)
     }

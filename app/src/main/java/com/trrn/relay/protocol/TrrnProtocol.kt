@@ -222,7 +222,7 @@ data class SignalingEnvelope(
     val messageId: String? = null,
     val blockedNumber: String? = null,
     val blockedNumbers: List<String>? = null,
-    val codec: String? = null, // "adpcm" or "pcm"
+    val codec: String? = null, // "opus", "adpcm", or "pcm"
     val udpSessionKey: String? = null,
     val securityHardened: Boolean? = null
 )
@@ -286,6 +286,7 @@ class UdpAudioCipher(authToken: String, private val allowPlaintextFallback: Bool
     private val sessionNoncePrefix = ByteArray(4)
     private val nonceCounter = java.util.concurrent.atomic.AtomicLong(1L)
     private val replayWindow = ReplayWindow(windowSize = 64)
+    private val opusCodec = OpusCodec()
     private val cipherThreadLocal = object : ThreadLocal<Cipher>() {
         override fun initialValue(): Cipher = Cipher.getInstance("AES/GCM/NoPadding")
     }
@@ -298,13 +299,15 @@ class UdpAudioCipher(authToken: String, private val allowPlaintextFallback: Bool
 
     fun resetReplayWindow() {
         replayWindow.reset()
+        opusCodec.reset()
     }
 
     fun encryptFrame(
         pcmPayload: ByteArray,
         sequence: Int,
         timestampMs: Int,
-        compressAdpcm: Boolean = true
+        compressAdpcm: Boolean = true,
+        useOpus: Boolean = true
     ): ByteArray {
         val counter = nonceCounter.getAndIncrement()
         val nonce = ByteArray(TrrnConstants.GCM_NONCE_SIZE)
@@ -321,9 +324,28 @@ class UdpAudioCipher(authToken: String, private val allowPlaintextFallback: Bool
         nonce[10] = (counter ushr 8).toByte()
         nonce[11] = counter.toByte()
 
-        val useAdpcm = compressAdpcm && pcmPayload.size >= 4 && (pcmPayload.size % 2 == 0)
-        val wirePayload = if (useAdpcm) ImaAdpcmCodec.encode(pcmPayload) else pcmPayload
-        val flags = if (useAdpcm) 0x03 else 0x01 // bit 0 = AES-GCM, bit 1 = IMA ADPCM
+        val canCompress = compressAdpcm && pcmPayload.size >= 4 && (pcmPayload.size % 2 == 0)
+        val opusPayload = if (useOpus && canCompress && pcmPayload.size == TrrnConstants.PCM_BYTES_PER_FRAME) {
+            opusCodec.encode(pcmPayload)
+        } else {
+            null
+        }
+        val wirePayload: ByteArray
+        val flags: Int
+        when {
+            opusPayload != null -> {
+                wirePayload = opusPayload
+                flags = 0x05 // bit 0 = AES-GCM, bit 2 = Opus (RFC 6716)
+            }
+            canCompress -> {
+                wirePayload = ImaAdpcmCodec.encode(pcmPayload)
+                flags = 0x03 // bit 0 = AES-GCM, bit 1 = IMA ADPCM fallback
+            }
+            else -> {
+                wirePayload = pcmPayload
+                flags = 0x01 // bit 0 = AES-GCM, raw PCM
+            }
+        }
 
         val header = ByteArray(TrrnConstants.UDP_HEADER_SIZE)
         val hdrBuf = ByteBuffer.wrap(header)
@@ -382,10 +404,10 @@ class UdpAudioCipher(authToken: String, private val allowPlaintextFallback: Bool
             return null
         }
 
-        val pcm = if ((flags and 0x02) != 0) {
-            ImaAdpcmCodec.decode(plain, TrrnConstants.SAMPLES_PER_FRAME)
-        } else {
-            plain
+        val pcm = when {
+            (flags and 0x04) != 0 -> opusCodec.decode(plain)
+            (flags and 0x02) != 0 -> ImaAdpcmCodec.decode(plain, TrrnConstants.SAMPLES_PER_FRAME)
+            else -> plain
         }
         if (pcm.isEmpty()) return null
         return sequence to pcm

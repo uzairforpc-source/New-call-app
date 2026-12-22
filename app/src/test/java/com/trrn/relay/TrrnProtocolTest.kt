@@ -55,11 +55,35 @@ class TrrnProtocolTest {
             pcm[i * 2] = (sample.toInt() and 0xFF).toByte()
             pcm[i * 2 + 1] = ((sample.toInt() ushr 8) and 0xFF).toByte()
         }
-        val packet = cipher.encryptFrame(pcm, 1, 1000, compressAdpcm = true)
+        val packet = cipher.encryptFrame(pcm, 1, 1000, compressAdpcm = true, useOpus = false)
+        assertEquals("ADPCM flag byte should be 0x03", 0x03.toByte(), packet[3])
         assertTrue("ADPCM packet should be far smaller than raw PCM", packet.size < 250)
         val decrypted = cipher.decryptFrame(packet, packet.size)
         assertNotNull(decrypted)
         assertEquals(TrrnConstants.PCM_BYTES_PER_FRAME, decrypted!!.second.size)
+    }
+
+    @Test
+    fun udpAudioCipherCompressesAndRoundTripsOpusFrame() {
+        val cipher = UdpAudioCipher("tok_opus_secret_789")
+        val pcm = ByteArray(TrrnConstants.PCM_BYTES_PER_FRAME)
+        for (i in 0 until TrrnConstants.SAMPLES_PER_FRAME) {
+            val sample = (sin(i * 0.15) * 12000.0).toInt().toShort()
+            pcm[i * 2] = (sample.toInt() and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((sample.toInt() ushr 8) and 0xFF).toByte()
+        }
+        // Encode a couple of frames so Opus stabilizes bitrate/frame size
+        var lastPacket: ByteArray? = null
+        for (seq in 1..3) {
+            val packet = cipher.encryptFrame(pcm, seq, seq * 20, compressAdpcm = true, useOpus = true)
+            assertEquals("Opus flag byte should be 0x05", 0x05.toByte(), packet[3])
+            val decrypted = cipher.decryptFrame(packet, packet.size)
+            assertNotNull("Opus frame $seq must decrypt and decode cleanly", decrypted)
+            assertEquals(seq, decrypted!!.first)
+            assertEquals(TrrnConstants.PCM_BYTES_PER_FRAME, decrypted.second.size)
+            lastPacket = packet
+        }
+        assertTrue("Opus packet should be compact (< 160 bytes)", lastPacket!!.size < 160)
     }
 
     @Test

@@ -1158,7 +1158,7 @@ class GatewayForegroundService : Service() {
                 channels = TrrnConstants.CHANNELS,
                 frameDurationMs = TrrnConstants.FRAME_DURATION_MS,
                 encrypted = true,
-                codec = "adpcm",
+                codec = "opus",
                 audioHalStatus = report.halStatus.name,
                 audioDiagnostic = report.diagnosticMessage
             )
@@ -1991,7 +1991,7 @@ class GatewayForegroundService : Service() {
                                     deviceId = _state.value.deviceId,
                                     sessionToken = _state.value.authToken,
                                     udpPort = TrrnConstants.UDP_PORT,
-                                    codec = "adpcm",
+                                    codec = "opus",
                                     securityHardened = true,
                                     blockedNumbers = prefs.getBlockedNumbers()
                                 )
