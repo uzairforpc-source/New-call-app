@@ -1735,6 +1735,8 @@ struct IosSmsThreadView: View {
     @State private var messageSimSlot: Int = 0
     @State private var didInitSim: Bool = false
     @State private var copiedMsgId: String? = nil
+    @State private var replyingTo: SmsMessageEntry? = nil
+    @FocusState private var composerFocused: Bool
 
     private var isNewCompose: Bool {
         address == "__NEW__" && resolvedAddress == nil
@@ -1817,72 +1819,94 @@ struct IosSmsThreadView: View {
                             let isSending = msg.status == "sending"
                             let isDelivered = msg.status == "delivered"
                             let otpCode = msg.direction != "out" ? OtpExtractor.extractCode(from: msg.body, sender: msg.address) : nil
-                            HStack {
-                                if msg.direction == "out" { Spacer(minLength: 48) }
-                                VStack(alignment: msg.direction == "out" ? .trailing : .leading, spacing: 4) {
-                                    Text(msg.body)
-                                        .font(.body)
-                                        .foregroundColor(msg.direction == "out" ? .white : .primary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 9)
-                                        .background(
-                                            msg.direction == "out"
-                                                ? (isFailed ? Color.red : Color(red: 0.20, green: 0.78, blue: 0.35))
-                                                : Color(.secondarySystemBackground)
-                                        )
-                                        .cornerRadius(18)
-                                        .contextMenu {
-                                            Button(role: .destructive) {
-                                                client.deleteSms(msg)
-                                            } label: {
-                                                Label("Delete Message", systemImage: "trash")
-                                            }
-                                        }
-
-                                    if let code = otpCode {
-                                        Button {
-                                            client.copyOtp(code)
-                                            copiedMsgId = msg.id
-                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                                                if copiedMsgId == msg.id { copiedMsgId = nil }
-                                            }
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                Image(systemName: copiedMsgId == msg.id ? "checkmark.circle.fill" : "doc.on.doc")
-                                                    .font(.caption2.bold())
-                                                Text(copiedMsgId == msg.id ? "Copied \(code)" : "Copy Code: \(code)")
-                                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                            }
-                                            .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.14))
-                                            .cornerRadius(12)
-                                        }
-                                        .buttonStyle(.plain)
+                            let isIncoming = msg.direction != "out"
+                            SwipeToReplySmsRow(
+                                enabled: isIncoming,
+                                onSwipeReply: {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        replyingTo = msg
                                     }
-
-                                    HStack(spacing: 6) {
-                                        if isFailed {
-                                            Text(msg.error ?? "Not Delivered")
-                                                .font(.caption2)
-                                                .foregroundColor(.red)
-                                            Button("Retry") {
-                                                client.retrySms(msg)
-                                            }
-                                            .font(.caption2.bold())
-                                            .foregroundColor(.red)
-                                        } else {
-                                            let label = msg.direction == "out"
-                                                ? (isSending ? "Sending..." : (isDelivered ? "Delivered ✓✓" : "Sent ✓"))
-                                                : "Received"
-                                            Text("\(label) · SIM \(msg.simSlot + 1)")
-                                                .font(.caption2)
-                                                .foregroundColor(isDelivered ? Color(red: 0.08, green: 0.50, blue: 0.24) : .secondary)
-                                        }
-                                    }
+                                    composerFocused = true
                                 }
-                                if msg.direction != "out" { Spacer(minLength: 48) }
+                            ) {
+                                HStack {
+                                    if !isIncoming { Spacer(minLength: 48) }
+                                    VStack(alignment: isIncoming ? .leading : .trailing, spacing: 4) {
+                                        Text(msg.body)
+                                            .font(.body)
+                                            .foregroundColor(isIncoming ? .primary : .white)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 9)
+                                            .background(
+                                                isIncoming
+                                                    ? Color(.secondarySystemBackground)
+                                                    : (isFailed ? Color.red : Color(red: 0.20, green: 0.78, blue: 0.35))
+                                            )
+                                            .cornerRadius(18)
+                                            .contextMenu {
+                                                if isIncoming {
+                                                    Button {
+                                                        CallHaptics.controlTap()
+                                                        withAnimation(.easeOut(duration: 0.18)) {
+                                                            replyingTo = msg
+                                                        }
+                                                        composerFocused = true
+                                                    } label: {
+                                                        Label("Reply", systemImage: "arrowshape.turn.up.left")
+                                                    }
+                                                }
+                                                Button(role: .destructive) {
+                                                    client.deleteSms(msg)
+                                                } label: {
+                                                    Label("Delete Message", systemImage: "trash")
+                                                }
+                                            }
+
+                                        if let code = otpCode {
+                                            Button {
+                                                client.copyOtp(code)
+                                                copiedMsgId = msg.id
+                                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                                    if copiedMsgId == msg.id { copiedMsgId = nil }
+                                                }
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Image(systemName: copiedMsgId == msg.id ? "checkmark.circle.fill" : "doc.on.doc")
+                                                        .font(.caption2.bold())
+                                                    Text(copiedMsgId == msg.id ? "Copied \(code)" : "Copy Code: \(code)")
+                                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                                }
+                                                .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.14))
+                                                .cornerRadius(12)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+
+                                        HStack(spacing: 6) {
+                                            if isFailed {
+                                                Text(msg.error ?? "Not Delivered")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.red)
+                                                Button("Retry") {
+                                                    client.retrySms(msg)
+                                                }
+                                                .font(.caption2.bold())
+                                                .foregroundColor(.red)
+                                            } else {
+                                                let label = isIncoming
+                                                    ? "Received"
+                                                    : (isSending ? "Sending..." : (isDelivered ? "Delivered ✓✓" : "Sent ✓"))
+                                                Text("\(label) · SIM \(msg.simSlot + 1)")
+                                                    .font(.caption2)
+                                                    .foregroundColor(isDelivered ? Color(red: 0.08, green: 0.50, blue: 0.24) : .secondary)
+                                            }
+                                        }
+                                    }
+                                    if isIncoming { Spacer(minLength: 48) }
+                                }
                             }
                             .id(msg.id)
                         }
@@ -1906,6 +1930,7 @@ struct IosSmsThreadView: View {
                     }
                 }
                 .onDisappear {
+                    replyingTo = nil
                     let key = ActorClient.phoneMatchKey(activeAddress)
                     let resolved = key.isEmpty ? activeAddress : key
                     if client.activeThreadKey == resolved {
@@ -1922,6 +1947,47 @@ struct IosSmsThreadView: View {
             }
 
             Divider()
+
+            if let replyMsg = replyingTo {
+                HStack(spacing: 10) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color(red: 0.20, green: 0.78, blue: 0.35))
+                        .frame(width: 4, height: 38)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(client.contactName(for: replyMsg.address) ?? replyMsg.address)
+                            .font(.caption.bold())
+                            .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                            .lineLimit(1)
+                        Text(replyMsg.body.trimmingCharacters(in: .whitespacesAndNewlines))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button {
+                        CallHaptics.controlTap()
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            replyingTo = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 20))
+                            .foregroundColor(Color(.systemGray3))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cancel reply")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemBackground))
+                .cornerRadius(12)
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 2)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
 
             HStack(spacing: 8) {
                 // In-chat SIM selector on the LEFT side of the message box
@@ -1945,6 +2011,7 @@ struct IosSmsThreadView: View {
                 .accessibilityLabel("Select SIM card for message")
 
                 TextField("Message", text: $draft)
+                    .focused($composerFocused)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
                     .background(Color(.secondarySystemBackground))
@@ -1953,9 +2020,17 @@ struct IosSmsThreadView: View {
                 Button {
                     let target = activeAddress.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleaned = EmergencyGuard.sanitize(target)
-                    guard !cleaned.isEmpty, !draft.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-                    let body = draft
+                    let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleaned.isEmpty, !trimmedDraft.isEmpty else { return }
+                    let body: String
+                    if let replyMsg = replyingTo {
+                        let quoted = replyMsg.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                        body = "\u{201C}\(quoted)\u{201D}\n\n\(trimmedDraft)"
+                    } else {
+                        body = draft
+                    }
                     draft = ""
+                    replyingTo = nil
                     if resolvedAddress == nil && address == "__NEW__" {
                         resolvedAddress = cleaned
                     }
@@ -2001,6 +2076,83 @@ struct IosSmsThreadView: View {
                 }
             }
         }
+    }
+}
+
+/// WhatsApp-style right-swipe row for incoming SMS messages.
+/// Only engages on clearly horizontal right drags so vertical scrolling remains smooth.
+private struct SwipeToReplySmsRow<Content: View>: View {
+    let enabled: Bool
+    let onSwipeReply: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var dragOffset: CGFloat = 0
+    @State private var didTriggerHaptic: Bool = false
+
+    private let triggerThreshold: CGFloat = 54
+    private let maxDrag: CGFloat = 76
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if enabled && dragOffset > 8 {
+                let progress = min(1.0, dragOffset / triggerThreshold)
+                ZStack {
+                    Circle()
+                        .fill(progress >= 1.0 ? Color(red: 0.20, green: 0.78, blue: 0.35) : Color(.secondarySystemBackground))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "arrowshape.turn.up.left.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(progress >= 1.0 ? .white : .secondary)
+                }
+                .scaleEffect(0.65 + 0.35 * progress)
+                .opacity(Double(progress))
+                .padding(.leading, 4)
+            }
+
+            content()
+                .offset(x: enabled ? dragOffset : 0)
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                .onChanged { value in
+                    guard enabled else { return }
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    // Ignore vertical scrolls and left swipes
+                    guard dx > 0, dx > abs(dy) * 1.35 else {
+                        if dragOffset > 0 && abs(dy) > abs(dx) {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+                                dragOffset = 0
+                            }
+                            didTriggerHaptic = false
+                        }
+                        return
+                    }
+                    let resisted: CGFloat
+                    if dx <= triggerThreshold {
+                        resisted = dx
+                    } else {
+                        resisted = triggerThreshold + (dx - triggerThreshold) * 0.28
+                    }
+                    dragOffset = min(maxDrag, resisted)
+                    if dragOffset >= triggerThreshold && !didTriggerHaptic {
+                        didTriggerHaptic = true
+                        CallHaptics.controlTap()
+                    }
+                }
+                .onEnded { value in
+                    guard enabled else { return }
+                    let shouldReply = dragOffset >= triggerThreshold - 2 && value.translation.width > 0
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+                        dragOffset = 0
+                    }
+                    didTriggerHaptic = false
+                    if shouldReply {
+                        onSwipeReply()
+                    }
+                }
+        )
     }
 }
 
