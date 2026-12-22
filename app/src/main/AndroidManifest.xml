@@ -139,20 +139,6 @@
             </intent-filter>
         </service>
 
-        <service
-            android:name=".gateway.TrrnUssdAccessibilityService"
-            android:enabled="true"
-            android:exported="true"
-            android:label="Simple Call USSD Menu Bridge"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/ussd_accessibility_config" />
-        </service>
-
         <receiver
             android:name=".gateway.SmsReceiver"
             android:enabled="true"

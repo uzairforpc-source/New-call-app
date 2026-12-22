@@ -18,6 +18,42 @@ data class RecentCallRecord(
     val timestampMs: Long
 )
 
+enum class SpeakerLeakTestMode(
+    val id: Int,
+    val title: String,
+    val subtitle: String
+) {
+    DEFAULT(
+        0,
+        "Default (No Test Fix)",
+        "Uses the standard muting method as your baseline."
+    ),
+    TEST_1_FORCE_VOLUME_ZERO(
+        1,
+        "Test 1: Force Modem & Call Volume Zero",
+        "Forces call, earpiece, and speaker volumes to true 0 on every call change."
+    ),
+    TEST_2_EXPANDED_MTK_MIXER(
+        2,
+        "Test 2: Expanded MediaTek / SmartPA Mute",
+        "Reads spaced dB/Db/enum formats and extra MT6789/MT6366/JBL amp switches."
+    ),
+    TEST_3_LOCK_FREE_REMUTE(
+        3,
+        "Test 3: Instant Lock-Free Re-Mute",
+        "Never skips mute commands during pickup and re-applies switches twice as fast."
+    ),
+    TEST_4_VENDOR_AUTO_DETECT(
+        4,
+        "Test 4: Vendor File Auto-Detect",
+        "Reads your phone's /vendor/etc audio files (read-only) to find exact speaker switches."
+    );
+
+    companion object {
+        fun fromId(id: Int): SpeakerLeakTestMode = entries.firstOrNull { it.id == id } ?: DEFAULT
+    }
+}
+
 class AppPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("trrn_relay_prefs", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
@@ -98,6 +134,13 @@ class AppPreferences(context: Context) {
 
     fun setMuteAndroidMicDuringRelay(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_MUTE_ANDROID_MIC_RELAY, false).apply()
+    }
+
+    fun getSpeakerLeakTestMode(): SpeakerLeakTestMode =
+        SpeakerLeakTestMode.fromId(prefs.getInt(KEY_SPEAKER_LEAK_TEST_MODE, 0))
+
+    fun setSpeakerLeakTestMode(mode: SpeakerLeakTestMode) {
+        prefs.edit().putInt(KEY_SPEAKER_LEAK_TEST_MODE, mode.id).apply()
     }
 
     fun isAutoNetworkRecoveryEnabled(): Boolean =
@@ -246,5 +289,6 @@ class AppPreferences(context: Context) {
         private const val KEY_RECENTS = "call_recents"
         private const val KEY_BLOCKED_NUMBERS = "blocked_numbers"
         private const val KEY_AUTO_RECORD_CALLS = "auto_record_calls"
+        private const val KEY_SPEAKER_LEAK_TEST_MODE = "speaker_leak_test_mode"
     }
 }

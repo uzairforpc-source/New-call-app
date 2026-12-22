@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import com.trrn.relay.data.SpeakerLeakTestMode
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -46,6 +47,7 @@ class VirtualAudioRouter(
     private val headsetBroadcastSent = AtomicBoolean(false)
     private val rootShellBusy = AtomicBoolean(false)
     private val mixerScanPending = AtomicBoolean(false)
+    private val remutePending = AtomicBoolean(false)
     private var watchdogJob: Job? = null
     private var activeRescanJob: Job? = null
 
@@ -67,11 +69,15 @@ class VirtualAudioRouter(
     @Volatile private var currentKeepUplinkUnmuted: Boolean = true
     @Volatile private var currentMuteAndroidMic: Boolean = false
     @Volatile private var currentUplinkUsesVoiceStream: Boolean = false
+    @Volatile private var currentTestMode: SpeakerLeakTestMode = SpeakerLeakTestMode.DEFAULT
     @Volatile private var mixerDumpWrittenForCall: Boolean = false
     @Volatile private var physicalMicParamsApplied: Boolean = false
     @Volatile private var lastMutedOutputCount: Int = 0
     @Volatile private var lastMutedMicCount: Int = 0
     @Volatile private var lastUnmatchedHints: List<String> = emptyList()
+    @Volatile private var vendorDiscoveryDone: Boolean = false
+    @Volatile private var detectedSmartPaInfo: String = "Not scanned yet"
+    private val vendorAutoDetectedControls = ConcurrentHashMap.newKeySet<String>()
 
     private val savedSystemSettings = ConcurrentHashMap<String, String>()
     // Key: (cardIndex, controlName) -> original value before we muted it
@@ -86,6 +92,77 @@ class VirtualAudioRouter(
         private set
 
     fun isVirtualPlugActive(): Boolean = virtualPlugActive.get() || headsetBroadcastSent.get()
+
+    fun getTestMode(): SpeakerLeakTestMode = currentTestMode
+
+    fun getMutedSpeakerCount(): Int = activeMixerOutputKeys.size
+
+    fun getMutedMicCount(): Int = activeMixerMicKeys.size
+
+    fun setTestMode(mode: SpeakerLeakTestMode) {
+        currentTestMode = mode
+    }
+
+    /**
+     * Switches the active speaker-leak test mode immediately.
+     * If a call is active, restores mixer controls touched by the previous mode first
+     * so each test runs cleanly in isolation with zero leftover mute contamination.
+     */
+    fun applyTestModeImmediately(
+        scope: CoroutineScope,
+        mode: SpeakerLeakTestMode,
+        onApplied: () -> Unit = {}
+    ) {
+        val prevMode = currentTestMode
+        currentTestMode = mode
+        if (!engaged.get()) {
+            onDiagnostic("Speaker Leak Test set to ${mode.title} (takes effect on next call).")
+            onApplied()
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            if (prevMode != mode && RootShell.hasRoot()) {
+                val tool = detectedMixerTool
+                val dashD = mixerSupportsDashD
+                val toRestore = savedMixerOriginals.toMap()
+                savedMixerOriginals.clear()
+                activeMixerMuteTargets.clear()
+                activeMixerOutputKeys.clear()
+                activeMixerMicKeys.clear()
+                if (tool != null && toRestore.isNotEmpty()) {
+                    val restoreCmd = buildString {
+                        toRestore.forEach { (cardAndCtrl, origVal) ->
+                            append(buildMixerSetCommand(tool, dashD, cardAndCtrl.first, cardAndCtrl.second, origVal))
+                        }
+                    }
+                    if (restoreCmd.isNotBlank()) {
+                        RootShell.exec(restoreCmd, timeoutMs = 8_000L)
+                    }
+                }
+            }
+            if (mode == SpeakerLeakTestMode.TEST_4_VENDOR_AUTO_DETECT) {
+                vendorDiscoveryDone = false
+            }
+            audioManager?.let {
+                applyFrameworkSilence(
+                    it,
+                    currentEnableVirtualHeadphone,
+                    currentSilenceIncomingRing,
+                    currentKeepUplinkUnmuted,
+                    currentMuteAndroidMic
+                )
+            }
+            // Restart watchdog so Test 3's faster cadence applies immediately
+            watchdogJob?.cancel()
+            watchdogJob = null
+            ensureWatchdog(scope, muteHardware = true, enableVirtualHeadphone = currentEnableVirtualHeadphone)
+
+            mixerScanPending.set(true)
+            rescanMixerSync(currentSilenceIncomingRing)
+            onDiagnostic("Switched live to ${mode.title} (${activeMixerOutputKeys.size} spk / ${activeMixerMicKeys.size} mic muted).")
+            onApplied()
+        }
+    }
 
     @SuppressLint("PrivateApi")
     fun engageSilence(
@@ -242,7 +319,8 @@ class VirtualAudioRouter(
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = false
             TelecomStateRegistry.setSpeaker(false)
-            val protectGlobalVoice = keepUplinkUnmuted && currentUplinkUsesVoiceStream
+            val forceZeroMode = currentTestMode == SpeakerLeakTestMode.TEST_1_FORCE_VOLUME_ZERO
+            val protectGlobalVoice = !forceZeroMode && keepUplinkUnmuted && currentUplinkUsesVoiceStream
             if (protectGlobalVoice) {
                 // Only avoid global ADJUST_MUTE on STREAM_VOICE_CALL when uplink actually fell back
                 // to USAGE_VOICE_COMMUNICATION. When USAGE_MEDIA is active, zero STREAM_VOICE_CALL hard!
@@ -323,9 +401,12 @@ class VirtualAudioRouter(
         watchdogJob = scope.launch(Dispatchers.IO) {
             var ticks = 0
             while (isActive && engaged.get()) {
-                delay(250L)
+                val fastMode = currentTestMode == SpeakerLeakTestMode.TEST_3_LOCK_FREE_REMUTE
+                delay(if (fastMode) 150L else 250L)
                 if (!engaged.get() || !muteHardware) break
                 val am = audioManager ?: break
+                val forceZeroMode = currentTestMode == SpeakerLeakTestMode.TEST_1_FORCE_VOLUME_ZERO
+                val protectGlobalVoice = !forceZeroMode && currentKeepUplinkUnmuted && currentUplinkUsesVoiceStream
                 var volumeJumped = false
                 runCatching {
                     @Suppress("DEPRECATION")
@@ -335,8 +416,7 @@ class VirtualAudioRouter(
                     } else if (am.isMicrophoneMute) {
                         am.isMicrophoneMute = false
                     }
-                    if (am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > 0) {
-                        val protectGlobalVoice = currentKeepUplinkUnmuted && currentUplinkUsesVoiceStream
+                    if (forceZeroMode || am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > 0) {
                         if (protectGlobalVoice) {
                             setStreamZeroWithoutGlobalMute(am, AudioManager.STREAM_VOICE_CALL)
                         } else {
@@ -362,16 +442,15 @@ class VirtualAudioRouter(
                     setVoiceDeviceVolumesZero(
                         includeRing = currentSilenceIncomingRing,
                         keepUplinkUnmuted = currentKeepUplinkUnmuted,
-                        protectGlobalVoice = currentKeepUplinkUnmuted && currentUplinkUsesVoiceStream
+                        protectGlobalVoice = protectGlobalVoice
                     )
                 }
                 ticks++
-                // Re-scan every ~1s during calls to catch SmartPA / earpiece / amp controls
-                // that MediaTek XOS powers on late (ringback, early media, answer, call waiting).
+                // Re-scan every ~1s normally (or every ~0.6s in Test 3)
                 val shouldFullRescan = mixerScanPending.compareAndSet(true, false) || (ticks % 4 == 0)
                 if (shouldFullRescan) {
                     rescanMixerSync(currentSilenceIncomingRing)
-                } else if (volumeJumped || ticks % 2 == 0) {
+                } else if (volumeJumped || remutePending.get() || ticks % 2 == 0) {
                     applyRootSilenceAndReassertSync(currentSilenceIncomingRing)
                 }
             }
@@ -606,6 +685,9 @@ class VirtualAudioRouter(
     private fun rescanMixerSync(silenceIncomingRing: Boolean) {
         if (!rootShellBusy.compareAndSet(false, true)) {
             mixerScanPending.set(true)
+            if (currentTestMode == SpeakerLeakTestMode.TEST_3_LOCK_FREE_REMUTE) {
+                remutePending.set(true)
+            }
             return
         }
         try {
@@ -613,10 +695,12 @@ class VirtualAudioRouter(
             var first = true
             while (keepScanning && engaged.get() && RootShell.hasRoot()) {
                 mixerScanPending.set(false)
+                remutePending.set(false)
                 applyRootSilenceAndReassertSync(if (first) silenceIncomingRing else currentSilenceIncomingRing)
                 scanAndMuteHardwareMixersLocked(logSummary = false)
                 first = false
-                keepScanning = mixerScanPending.get()
+                keepScanning = mixerScanPending.get() ||
+                    (currentTestMode == SpeakerLeakTestMode.TEST_3_LOCK_FREE_REMUTE && remutePending.get())
             }
         } finally {
             rootShellBusy.set(false)
@@ -625,9 +709,21 @@ class VirtualAudioRouter(
 
     private fun applyRootSilenceAndReassertAsync(scope: CoroutineScope, silenceIncomingRing: Boolean) {
         scope.launch(Dispatchers.IO) {
-            if (!rootShellBusy.compareAndSet(false, true)) return@launch
+            if (!rootShellBusy.compareAndSet(false, true)) {
+                if (currentTestMode == SpeakerLeakTestMode.TEST_3_LOCK_FREE_REMUTE) {
+                    remutePending.set(true)
+                }
+                return@launch
+            }
             try {
-                applyRootSilenceAndReassertSync(silenceIncomingRing)
+                do {
+                    remutePending.set(false)
+                    applyRootSilenceAndReassertSync(silenceIncomingRing)
+                } while (
+                    engaged.get() &&
+                    currentTestMode == SpeakerLeakTestMode.TEST_3_LOCK_FREE_REMUTE &&
+                    remutePending.get()
+                )
             } finally {
                 rootShellBusy.set(false)
             }
@@ -674,13 +770,18 @@ class VirtualAudioRouter(
             if (!RootShell.hasRoot()) return
             val tool = detectedMixerTool
             val dashD = mixerSupportsDashD
-            val protectGlobalVoice = currentKeepUplinkUnmuted && currentUplinkUsesVoiceStream
+            val forceZeroMode = currentTestMode == SpeakerLeakTestMode.TEST_1_FORCE_VOLUME_ZERO
+            val protectGlobalVoice = !forceZeroMode && currentKeepUplinkUnmuted && currentUplinkUsesVoiceStream
             val cmd = buildString {
                 if (!protectGlobalVoice) {
                     append("(cmd audio set-stream-volume 0 0 0 2>/dev/null || ")
                     append("cmd media_session volume --stream 0 --set 0 2>/dev/null || ")
                     append("media volume --stream 0 --set 0 2>/dev/null); ")
                     append("settings put system volume_voice 0 2>/dev/null; ")
+                }
+                if (forceZeroMode) {
+                    append("settings put system volume_voice_bluetooth_sco 0 2>/dev/null; ")
+                    append("settings put system volume_voice_usb_headset 0 2>/dev/null; ")
                 }
                 append("(cmd audio set-stream-volume 8 0 0 2>/dev/null || ")
                 append("cmd media_session volume --stream 8 --set 0 2>/dev/null || ")
@@ -724,6 +825,9 @@ class VirtualAudioRouter(
     private fun scanAndMuteHardwareMixersLocked(logSummary: Boolean) {
         runCatching {
             if (!RootShell.hasRoot()) return
+            if (currentTestMode == SpeakerLeakTestMode.TEST_4_VENDOR_AUTO_DETECT && !vendorDiscoveryDone) {
+                discoverVendorAudioControlsReadOnly()
+            }
             val tool = resolveMixerTool() ?: run {
                 if (logSummary) onDiagnostic("Mixer: neither tinymix nor amixer found — relying on root volume + virtual headset.")
                 return
@@ -789,6 +893,8 @@ class VirtualAudioRouter(
         val hints = lastUnmatchedHints.take(10).joinToString(", ")
         return buildString {
             append("Model: ${Build.MODEL} (${Build.HARDWARE})\n")
+            append("Test Mode: ${currentTestMode.title}\n")
+            append("SmartPA Info: $detectedSmartPaInfo\n")
             append("Route: $lastRouteNote\n")
             append("Speaker mixers muted: ${activeMixerOutputKeys.size.coerceAtLeast(lastMutedOutputCount)}")
             if (outList.isNotEmpty()) append(" [$outList]")
@@ -796,10 +902,105 @@ class VirtualAudioRouter(
             append("Mic mixers muted: ${activeMixerMicKeys.size.coerceAtLeast(lastMutedMicCount)}")
             if (micList.isNotEmpty()) append(" [$micList]")
             append("\n")
-            append("Legacy SW mic mute: $currentMuteAndroidMic\n")
+            if (vendorAutoDetectedControls.isNotEmpty()) {
+                append("Vendor discovered: ${vendorAutoDetectedControls.take(15).joinToString(", ")}\n")
+            }
             if (hints.isNotEmpty()) append("Unmatched hints: $hints\n")
             append("Full dump path: /data/local/tmp/simplecall_mixer_dump.txt")
         }
+    }
+
+    /**
+     * Read-only root discovery for Test 4: inspects SmartPA drivers and /vendor/etc audio XMLs
+     * to find exact speaker/receiver/earpiece mixer control names on the Infinix X6833B.
+     */
+    private fun discoverVendorAudioControlsReadOnly() {
+        vendorDiscoveryDone = true
+        runCatching {
+            val driverRes = RootShell.exec(
+                "ls /sys/bus/i2c/drivers 2>/dev/null | grep -iE 'aw8|aw_|fs1|sia|tfa|tas|cs35|rt55|smartpa|spk|amp' || true; " +
+                    "ls /sys/module 2>/dev/null | grep -iE 'aw8|aw_|fs1|sia|tfa|tas|cs35|rt55|smartpa|mt6366|mt6789' || true",
+                timeoutMs = 5_000L
+            )
+            val hits = driverRes.output.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            detectedSmartPaInfo = if (hits.isNotEmpty()) hits.joinToString(", ") else "No SmartPA name matched"
+
+            val xmlRes = RootShell.exec(
+                "grep -rhiE 'ctl name=\"[^\"]*(rcv|ear|handset|spk|speaker|smartpa|aw_|aw8|fs1|sia|amp|adda_dl|lol|hpl|hpr)[^\"]*\"' " +
+                    "/vendor/etc/mixer_paths*.xml /vendor/etc/audio_device.xml /vendor/etc/audio_param/*.xml 2>/dev/null | head -n 160",
+                timeoutMs = 6_000L
+            )
+            val nameRegex = Regex("ctl\\s+name=\"([^\"]+)\"")
+            var added = 0
+            for (m in nameRegex.findAll(xmlRes.output)) {
+                val ctrl = m.groupValues[1].trim()
+                val low = ctrl.lowercase()
+                val isInputOrUnsafe = listOf("mic", "adc", "dmic", "amic", "tx", "ul_", "_ul", "uplink", "record", "capture", "loopback")
+                    .any { low.contains(it) }
+                if (!isInputOrUnsafe && ctrl.isNotEmpty()) {
+                    vendorAutoDetectedControls.add(low)
+                    added++
+                }
+            }
+            onDiagnostic("Vendor scan: SmartPA=[$detectedSmartPaInfo], found $added speaker/earpiece mixer names.")
+        }
+    }
+
+    /**
+     * Builds an uncapped read-only sound diagnostic text ready to copy/paste for analysis.
+     */
+    fun buildFullAudioDiagnosticsDump(): String {
+        if (!RootShell.hasRoot()) {
+            return "Root access is required to read your phone's sound switch list.\n" + getDiagnosticsSummary()
+        }
+        val tool = resolveMixerTool()
+        val cards = discoverSoundCards()
+        val sb = StringBuilder()
+        sb.appendLine("=== Simple Call Full Sound Diagnostic ===")
+        sb.appendLine("Model: ${Build.MODEL} (${Build.DEVICE} / ${Build.HARDWARE})")
+        sb.appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+        sb.appendLine("Build: ${Build.DISPLAY}")
+        sb.appendLine("Active Test Mode: ${currentTestMode.title}")
+        sb.appendLine("Muted now: ${activeMixerOutputKeys.size} spk / ${activeMixerMicKeys.size} mic")
+        sb.appendLine("Route: $lastRouteNote")
+        sb.appendLine()
+
+        val metaCmd = """
+            echo "--- /proc/asound/cards ---"
+            cat /proc/asound/cards 2>/dev/null
+            echo "--- /proc/asound/pcm ---"
+            cat /proc/asound/pcm 2>/dev/null
+            echo "--- SmartPA drivers (i2c/module) ---"
+            ls /sys/bus/i2c/drivers 2>/dev/null | grep -iE 'aw|fs1|sia|tfa|tas|cs35|rt55|pa|spk|amp|aud' || true
+            ls /sys/module 2>/dev/null | grep -iE 'aw|fs1|sia|tfa|tas|cs35|rt55|smartpa|mt6366|mt6789|snd_soc' || true
+            echo "--- Vendor audio XML files ---"
+            ls /vendor/etc/*audio* /vendor/etc/*mixer* 2>/dev/null || true
+            echo "--- Vendor speaker/RCV kctls ---"
+            grep -rhiE 'ctl name="[^"]*(rcv|ear|handset|spk|speaker|smartpa|aw|fs1|sia|tfa|tas|amp|adda_dl|lol|hpl|hpr)[^"]*"' /vendor/etc/mixer_paths*.xml /vendor/etc/audio_device.xml /vendor/etc/audio_param/*.xml 2>/dev/null | sort -u | head -n 200 || true
+        """.trimIndent()
+        val metaRes = RootShell.exec(metaCmd, timeoutMs = 8_000L)
+        sb.appendLine(metaRes.output)
+        sb.appendLine()
+
+        if (tool != null) {
+            sb.appendLine("--- Full Mixer Output ($tool, cards=${cards.joinToString(",")}) ---")
+            for (c in cards) {
+                val listCmd = if (tool.endsWith("amixer")) {
+                    "${shQuote(tool)} -c $c contents 2>/dev/null"
+                } else if (mixerSupportsDashD) {
+                    "${shQuote(tool)} -D $c 2>/dev/null"
+                } else {
+                    if (c != 0) continue
+                    "${shQuote(tool)} 2>/dev/null"
+                }
+                val mixRes = RootShell.exec(listCmd, timeoutMs = 10_000L)
+                sb.appendLine("### Card $c ###")
+                sb.appendLine(mixRes.output)
+            }
+        } else {
+            sb.appendLine("No tinymix/amixer binary found.")
+        }
+        return sb.toString()
     }
 
     /**
@@ -978,11 +1179,37 @@ class VirtualAudioRouter(
                 current to target
             }
             "ENUM" -> {
-                val tokens = valueSpec.split(Regex("""\s+""")).filter { it.isNotBlank() }
+                val expanded = currentTestMode == SpeakerLeakTestMode.TEST_2_EXPANDED_MTK_MIXER
+                val rawTokens = valueSpec.split(Regex("""\s+""")).filter { it.isNotBlank() }
+                // Merge spaced dB tokens (e.g. "-6" "dB" -> "-6 dB") in Test 2
+                val tokens = if (expanded) {
+                    val merged = mutableListOf<String>()
+                    var i = 0
+                    while (i < rawTokens.size) {
+                        val curTok = rawTokens[i]
+                        val nextTok = rawTokens.getOrNull(i + 1)
+                        if (nextTok != null && nextTok.equals("db", true) && Regex("""^[>*\[]?[+-]?\d+(?:\.\d+)?$""").matches(curTok)) {
+                            merged.add("$curTok $nextTok")
+                            i += 2
+                        } else {
+                            merged.add(curTok)
+                            i++
+                        }
+                    }
+                    merged
+                } else {
+                    rawTokens
+                }
                 if (tokens.isEmpty()) return null
-                val selectedRaw = tokens.firstOrNull { it.startsWith(">") } ?: return null
-                val current = selectedRaw.removePrefix(">")
-                val choices = tokens.map { it.removePrefix(">") }
+                val selectedRaw = tokens.firstOrNull { it.startsWith(">") }
+                    ?: if (expanded) {
+                        tokens.firstOrNull { it.startsWith("*") || (it.startsWith("[") && it.endsWith("]")) }
+                    } else {
+                        null
+                    }
+                    ?: return null
+                val current = selectedRaw.removePrefix(">").removePrefix("*").removeSurrounding("[", "]")
+                val choices = tokens.map { it.removePrefix(">").removePrefix("*").removeSurrounding("[", "]") }
                 if (choices.size < 2) return null
 
                 val target = if (isMuteControl) {
@@ -999,6 +1226,7 @@ class VirtualAudioRouter(
                         ?: choices.firstOrNull { it.equals("disable", true) || it.equals("disabled", true) }
                         ?: choices.firstOrNull { it.equals("zero", true) || it == "0" }
                         ?: choices.firstOrNull { it.equals("none", true) }
+                        ?: (if (expanded) choices.firstOrNull { it.equals("min", true) || it.equals("low", true) || it.equals("close", true) } else null)
                         ?: pickLowestDbChoice(choices)
                         ?: return null
                 }
@@ -1009,7 +1237,7 @@ class VirtualAudioRouter(
     }
 
     private fun pickLowestDbChoice(choices: List<String>): String? {
-        val dbRegex = Regex("""^(-?\d+(?:\.\d+)?)\s*db$""", RegexOption.IGNORE_CASE)
+        val dbRegex = Regex("""^([+-]?\d+(?:\.\d+)?)\s*db$""", RegexOption.IGNORE_CASE)
         val parsed = choices.mapNotNull { ch ->
             dbRegex.find(ch.trim())?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { ch to it }
         }
@@ -1133,15 +1361,35 @@ class VirtualAudioRouter(
         val n = rawName.lowercase().trim()
         if (n.isEmpty()) return false
 
+        val expandedMtk = currentTestMode == SpeakerLeakTestMode.TEST_2_EXPANDED_MTK_MIXER
+        val vendorAuto = currentTestMode == SpeakerLeakTestMode.TEST_4_VENDOR_AUTO_DETECT
+
+        // Test 4: allow exact speaker/earpiece names discovered directly from /vendor/etc audio XMLs
+        if (vendorAuto && vendorAutoDetectedControls.contains(n)) {
+            val hardBlock = listOf("tx", "adc", "dec", "mic", "dmic", "amic", "uplink", "_ul", "ul_", "record", "capture", "loopback")
+            if (hardBlock.none { n.contains(it) }) return true
+        }
+
         // Hard deny-list (protects VOICE_CALL capture, TX uplink, DSP & core call routing graph)
-        val coreCaptureOrUplinkBlocked = listOf(
-            "tx", "adc", "dec", "mic", "dmic", "amic", "uplink", "_ul", "ul_", "ul ",
-            "record", "incall_rec", "voc_rec", "audio_rec", "voice_rec", "call_rec",
-            "pcm_rec", "ul_rec", "rec_vol", "rec_gain", "rec_switch", "rec_mute",
-            "capture", "modem", "afe", "q6", "mmode", "slim",
-            "bgs", "speech_", "md_", "dsp", "multimedia", "loopback", "voip",
-            "routing", "vi_", "iv_", "anc", "ecns", "sidetone"
-        )
+        val coreCaptureOrUplinkBlocked = if (expandedMtk) {
+            listOf(
+                "tx", "adc", "dec", "mic", "dmic", "amic", "uplink", "_ul", "ul_", "ul ",
+                "record", "incall_rec", "voc_rec", "audio_rec", "voice_rec", "call_rec",
+                "pcm_rec", "ul_rec", "rec_vol", "rec_gain", "rec_switch", "rec_mute",
+                "capture", "q6", "mmode", "slim",
+                "bgs", "speech_", "md_", "multimedia", "loopback", "voip",
+                "vi_", "iv_", "anc", "ecns"
+            )
+        } else {
+            listOf(
+                "tx", "adc", "dec", "mic", "dmic", "amic", "uplink", "_ul", "ul_", "ul ",
+                "record", "incall_rec", "voc_rec", "audio_rec", "voice_rec", "call_rec",
+                "pcm_rec", "ul_rec", "rec_vol", "rec_gain", "rec_switch", "rec_mute",
+                "capture", "modem", "afe", "q6", "mmode", "slim",
+                "bgs", "speech_", "md_", "dsp", "multimedia", "loopback", "voip",
+                "routing", "vi_", "iv_", "anc", "ecns", "sidetone"
+            )
+        }
         if (coreCaptureOrUplinkBlocked.any { n.contains(it) }) return false
 
         // Explicit physical speaker/SmartPA amp switches are safe even if tagged with i2s/tdm/voice
@@ -1149,12 +1397,14 @@ class VirtualAudioRouter(
             "smartpa", "smart_pa", "aw_dev", "aw_pa", "aw_spk", "aw88", "aw87", "awinic",
             "fs16", "fs18", "sia81", "ext_speaker_amp", "ext_spk_amp", "speaker_amp",
             "spk_amp", "audio_amp_l", "audio_amp_r", "voice_amp", "rcv_amp", "ear_amp",
-            "headset_speaker_amp"
+            "headset_speaker_amp", "tfa98", "tas25", "tas27", "cs35l", "rt55"
         )
         val isExplicitAmp = explicitAmpOverride.any { n.contains(it) }
 
         val transportBlocked = listOf("mi2s", "tdm", "i2s", "pcm", "voice_call", "voc", "in_call", "incall")
-        if (!isExplicitAmp && transportBlocked.any { n.contains(it) }) return false
+        if (!isExplicitAmp && !(expandedMtk && (n.contains("voice_playback") || n.contains("i2s3_") || n.contains("adda_dl"))) && transportBlocked.any { n.contains(it) }) {
+            return false
+        }
 
         // Safe analog output muxes (only altered when ENUM offers Off/Open/Mute/None/Zero!)
         val safeOutputMuxes = listOf(
@@ -1164,6 +1414,11 @@ class VirtualAudioRouter(
             "headphone mux", "headset mux", "dac in mux", "adda_dl_ch1", "adda_dl_ch2", "adda dl ch"
         )
         if (safeOutputMuxes.any { n.contains(it) }) return true
+
+        // Test 2 also allows MediaTek MT6789/MT6366/SmartPA output switches containing mux/mixer
+        if (expandedMtk && listOf("handset", "receiver", "earpiece", "spk", "speaker", "rcv", "adda_dl", "aw_dev", "fs18", "sia81", "voice_playback").any { n.contains(it) }) {
+            return true
+        }
 
         if (n.contains("mux") || n.contains("mixer") || n.contains("comp")) return false
 

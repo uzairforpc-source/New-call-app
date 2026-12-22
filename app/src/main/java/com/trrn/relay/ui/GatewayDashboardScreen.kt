@@ -2,6 +2,7 @@ package com.trrn.relay.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -42,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.trrn.relay.data.SpeakerLeakTestMode
 import com.trrn.relay.gateway.GatewayDashboardState
 import com.trrn.relay.gateway.SetupCheckItem
 
@@ -100,6 +104,8 @@ fun GatewayDashboardScreen(
     onToggleVirtualHeadphone: (Boolean) -> Unit = {},
     onToggleMuteAndroidMic: (Boolean) -> Unit = {},
     onCopyAudioDiagnostics: () -> Unit = {},
+    onSelectSpeakerLeakTestMode: (SpeakerLeakTestMode) -> Unit = {},
+    onCopyFullSoundList: () -> Unit = {},
     onToggleAutoNetwork: (Boolean) -> Unit = {},
     onSaveHotspotConfig: (String, String) -> Unit = { _, _ -> },
     onInstallApkUpdate: () -> Unit = {},
@@ -108,6 +114,7 @@ fun GatewayDashboardScreen(
     var showSettings by remember { mutableStateOf(false) }
     var hotspotSsidDraft by remember(state.hotspotSsid) { mutableStateOf(state.hotspotSsid) }
     var hotspotPassDraft by remember(state.hotspotPassword) { mutableStateOf(state.hotspotPassword) }
+    var soundListCopied by remember { mutableStateOf(false) }
 
     if (showSettings) {
         Scaffold(
@@ -149,6 +156,84 @@ fun GatewayDashboardScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF0F766E)
                         )
+                    }
+                }
+
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Speaker Leak Test (One at a Time)", fontWeight = FontWeight.SemiBold, color = Color(0xFF0F172A))
+                        Text(
+                            "Pick one test fix at a time. Switching turns off the previous test right away — even during a call — so you can tell me which one stops the leak.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF475569)
+                        )
+                        SpeakerLeakTestMode.entries.forEachIndexed { idx, mode ->
+                            val selected = state.speakerLeakTestMode == mode
+                            if (idx > 0) HorizontalDivider(color = Color(0xFFF1F5F9))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelectSpeakerLeakTestMode(mode) }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = { onSelectSpeakerLeakTestMode(mode) },
+                                    colors = RadioButtonDefaults.colors(selectedColor = Color(0xFF16A34A))
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(top = 6.dp, start = 4.dp)
+                                ) {
+                                    Text(
+                                        text = mode.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) Color(0xFF15803D) else Color(0xFF0F172A)
+                                    )
+                                    Text(
+                                        text = mode.subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color(0xFF475569)
+                                    )
+                                }
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFF0FDF4),
+                            border = BorderStroke(1.dp, Color(0xFFBBF7D0))
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = state.speakerTestStatusNote.ifBlank { "Active: ${state.speakerLeakTestMode.title}" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF166534)
+                                )
+                                Text(
+                                    text = "Muted right now: ${state.mutedSpeakerCount} speaker switches · ${state.mutedMicCount} mic switches",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF15803D)
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                soundListCopied = true
+                                onCopyFullSoundList()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (soundListCopied) "Copied — paste it in chat" else "Copy Full Sound List (X6833B)")
+                        }
                     }
                 }
 

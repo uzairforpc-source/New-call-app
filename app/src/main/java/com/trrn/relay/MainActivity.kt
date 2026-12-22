@@ -224,6 +224,26 @@ class MainActivity : ComponentActivity() {
                                 cm?.setPrimaryClip(ClipData.newPlainText("Simple Call Audio Diagnostics", report))
                                 gatewayService?.setStatusNote("Copied audio mixer diagnostics.")
                             },
+                            onSelectSpeakerLeakTestMode = { mode ->
+                                gatewayService?.setSpeakerLeakTestMode(mode)
+                            },
+                            onCopyFullSoundList = {
+                                val svc = gatewayService
+                                if (svc == null) {
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Simple Call Sound List", "Start relay service first."))
+                                } else {
+                                    svc.setStatusNote("Reading your phone's full sound list...")
+                                    Thread {
+                                        val dump = svc.buildFullAudioDiagnosticsDump()
+                                        runOnUiThread {
+                                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Simple Call Full Sound List", dump))
+                                            svc.setStatusNote("Full sound list copied — paste it in chat.")
+                                        }
+                                    }.start()
+                                }
+                            },
                             onToggleAutoNetwork = { gatewayService?.setAutoNetworkRecoveryEnabled(it) },
                             onSaveHotspotConfig = { ssid, pass -> gatewayService?.saveHotspotConfig(ssid, pass) },
                             onInstallApkUpdate = {

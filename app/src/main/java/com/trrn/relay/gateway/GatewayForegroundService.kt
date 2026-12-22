@@ -41,6 +41,7 @@ import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import com.trrn.relay.R
 import com.trrn.relay.data.AppPreferences
+import com.trrn.relay.data.SpeakerLeakTestMode
 import com.trrn.relay.protocol.CallState
 import com.trrn.relay.protocol.EmergencyGuard
 import com.trrn.relay.protocol.PairingPayload
@@ -109,6 +110,10 @@ data class GatewayDashboardState(
     val muteAndroidMicDuringRelay: Boolean = false,
     val virtualHeadphoneActive: Boolean = false,
     val audioRouteNote: String = "Normal phone audio",
+    val speakerLeakTestMode: SpeakerLeakTestMode = SpeakerLeakTestMode.DEFAULT,
+    val mutedSpeakerCount: Int = 0,
+    val mutedMicCount: Int = 0,
+    val speakerTestStatusNote: String = "",
     val autoNetworkRecoveryEnabled: Boolean = true,
     val lastSharedWifiSsid: String? = null,
     val sharedWifiSsids: List<String> = emptyList(),
@@ -200,6 +205,7 @@ class GatewayForegroundService : Service() {
         prefs = AppPreferences(this)
         audioBridge = GatewayAudioBridge(this) { msg -> appendLog(msg) }
         virtualAudioRouter = VirtualAudioRouter(this) { msg -> appendLog(msg) }
+        virtualAudioRouter.setTestMode(prefs.getSpeakerLeakTestMode())
         callRecorder = CallRecorder(this)
         audioBridge.onDownlinkTap = { frame -> callRecorder.onDownlinkFrame(frame) }
         audioBridge.onUplinkTap = { frame -> callRecorder.onUplinkFrame(frame) }
@@ -417,6 +423,36 @@ class GatewayForegroundService : Service() {
 
     fun getAudioDiagnosticsSummary(): String = virtualAudioRouter.getDiagnosticsSummary()
 
+    fun buildFullAudioDiagnosticsDump(): String = virtualAudioRouter.buildFullAudioDiagnosticsDump()
+
+    fun setSpeakerLeakTestMode(mode: SpeakerLeakTestMode) {
+        prefs.setSpeakerLeakTestMode(mode)
+        val isCallLive = TelecomStateRegistry.callState.value.let {
+            it == CallState.DIALING || it == CallState.RINGING || it == CallState.ACTIVE
+        }
+        _state.value = _state.value.copy(
+            speakerLeakTestMode = mode,
+            speakerTestStatusNote = if (isCallLive) {
+                "Applying ${mode.title} right now..."
+            } else {
+                "Saved: ${mode.title} (active on your next call)"
+            }
+        )
+        virtualAudioRouter.applyTestModeImmediately(serviceScope, mode) {
+            _state.value = _state.value.copy(
+                speakerLeakTestMode = mode,
+                mutedSpeakerCount = virtualAudioRouter.getMutedSpeakerCount(),
+                mutedMicCount = virtualAudioRouter.getMutedMicCount(),
+                audioRouteNote = virtualAudioRouter.lastRouteNote,
+                speakerTestStatusNote = if (isCallLive) {
+                    "Active now: ${mode.title} (${virtualAudioRouter.getMutedSpeakerCount()} spk muted)"
+                } else {
+                    "Ready: ${mode.title} (applies automatically on next call)"
+                }
+            )
+        }
+    }
+
     fun silenceIncomingRinger(notifyPeer: Boolean = true, source: String = "local") {
         if (TelecomStateRegistry.callState.value != CallState.RINGING ||
             TelecomStateRegistry.callDirection.value != "in"
@@ -572,6 +608,10 @@ class GatewayForegroundService : Service() {
             muteAndroidMicDuringRelay = prefs.isMuteAndroidMicDuringRelay(),
             virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
             audioRouteNote = virtualAudioRouter.lastRouteNote,
+            speakerLeakTestMode = prefs.getSpeakerLeakTestMode(),
+            mutedSpeakerCount = virtualAudioRouter.getMutedSpeakerCount(),
+            mutedMicCount = virtualAudioRouter.getMutedMicCount(),
+            speakerTestStatusNote = "Ready: ${prefs.getSpeakerLeakTestMode().title}",
             autoNetworkRecoveryEnabled = prefs.isAutoNetworkRecoveryEnabled(),
             lastSharedWifiSsid = prefs.getLastSharedWifiSsid(),
             sharedWifiSsids = prefs.getSharedWifiSsids(),

@@ -3345,14 +3345,19 @@ final class UnfairLock: @unchecked Sendable {
 }
 
 /// Real-time safe circular jitter buffer for 16 kHz mono Int16 PCM downlink audio.
-/// Uses a snappy 40ms Wi-Fi cushion, 4-slot out-of-order packet reordering, sequence dedup,
-/// and smooth exponential decay on rare underruns instead of hard silence clicks.
+/// Tuned for fluent Wi-Fi calls: 60ms cushion, 6-slot out-of-order reordering,
+/// smooth frame-repeat packet-loss concealment, plus zero-allocation soft bass boost,
+/// gentle loudness boost, and soft-knee limiting for the iPhone 13 Pro Max earpiece/speaker.
 final class PcmJitterRingBuffer: @unchecked Sendable {
     private let lock = UnfairLock()
     private let capacity: Int
     private let targetPrebuffer: Int
     private let maxBuffered: Int
     private var samples: [Int16]
+    private var lastFrameSamples: [Float]
+    private var lastFrameIndex: Int = 0
+    private var lastFrameValid: Bool = false
+    private var concealFramesUsed: Int = 0
     private var readIndex: Int = 0
     private var writeIndex: Int = 0
     private var count: Int = 0
@@ -3362,16 +3367,22 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     private var hasSeq: Bool = false
     private var expectedSeq: UInt32 = 0
     private var reorderSlots: [UInt32: Data] = [:]
+    // Zero-alloc soft bass boost + DC blocker + soft AGC state (render thread only)
+    private var dcPrevIn: Float = 0.0
+    private var dcPrevOut: Float = 0.0
+    private var bassLp: Float = 0.0
+    private var envLevel: Float = 0.05
 
     init(
-        capacity: Int = ActorConstants.samplesPerFrame * 20,      // 400ms ring
-        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 2, // 40ms snappy Wi-Fi cushion
-        maxBuffered: Int = ActorConstants.samplesPerFrame * 8      // 160ms latency cap
+        capacity: Int = ActorConstants.samplesPerFrame * 24,      // 480ms ring
+        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 3, // 60ms fluent Wi-Fi cushion
+        maxBuffered: Int = ActorConstants.samplesPerFrame * 10     // 200ms latency cap
     ) {
         self.capacity = capacity
         self.targetPrebuffer = targetPrebuffer
         self.maxBuffered = maxBuffered
         self.samples = [Int16](repeating: 0, count: capacity)
+        self.lastFrameSamples = [Float](repeating: 0, count: ActorConstants.samplesPerFrame)
     }
 
     func reset() {
@@ -3381,10 +3392,17 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         count = 0
         primed = false
         lastSample = 0.0
+        lastFrameIndex = 0
+        lastFrameValid = false
+        concealFramesUsed = 0
         underrunSamples = 0
         hasSeq = false
         expectedSeq = 0
         reorderSlots.removeAll(keepingCapacity: true)
+        dcPrevIn = 0.0
+        dcPrevOut = 0.0
+        bassLp = 0.0
+        envLevel = 0.05
         lock.unlock()
     }
 
@@ -3460,17 +3478,17 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
                 expectedSeq = seq &+ 1
                 enqueuePcmLocked(pcm)
             } else {
-                // Slightly ahead (out-of-order Wi-Fi packet): stash up to 4 slots to reorder cleanly
+                // Slightly ahead (out-of-order Wi-Fi packet): stash up to 6 slots to reorder smoothly
                 if reorderSlots[seq] == nil {
                     reorderSlots[seq] = pcm
                 }
-                while reorderSlots.count > 4 {
+                while reorderSlots.count > 6 {
                     if let nextPcm = reorderSlots.removeValue(forKey: expectedSeq) {
                         enqueuePcmLocked(nextPcm)
                         expectedSeq = expectedSeq &+ 1
                     } else if let minKey = reorderSlots.keys.min(by: { Int32(bitPattern: $0 &- expectedSeq) < Int32(bitPattern: $1 &- expectedSeq) }) {
                         let gap = Int32(bitPattern: minKey &- expectedSeq)
-                        if gap > 0 && gap <= 2 {
+                        if gap > 0 && gap <= 3 {
                             for _ in 0..<gap {
                                 concealLocked(sampleCount: sampleCount)
                             }
@@ -3518,30 +3536,94 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
         var localLast = lastSample
         var localUnderrun = underrunSamples
         let cap = capacity
+        let histLen = lastFrameSamples.count
+        var histIdx = lastFrameIndex
+        var histValid = lastFrameValid
+        var cFrames = concealFramesUsed
+        // Smooth speech enhancer constants (16 kHz): ~220 Hz low-shelf bass warmth + soft loudness boost
+        let dcCoeff: Float = 0.992
+        let bassAlpha: Float = 0.085   // ~220 Hz 1-pole low-pass at 16 kHz
+        let bassBoost: Float = 0.28    // gentle warm low-end lift without muddy distortion
+        let baseGain: Float = 1.75     // +4.9 dB fuller earpiece & speaker level
+        let maxAutoGain: Float = 2.45  // gentle extra lift for quiet callers
 
         for i in 0..<frameCount {
+            var raw: Float
             if localCount > 0 {
                 let s = Float(samples[localRead]) / 32768.0
                 localRead += 1
                 if localRead == cap { localRead = 0 }
                 localCount -= 1
+                lastFrameSamples[histIdx] = s
+                histIdx += 1
+                if histIdx == histLen {
+                    histIdx = 0
+                    histValid = true
+                }
                 localLast = s
                 localUnderrun = 0
-                dst[i] = s
+                cFrames = 0
+                raw = s
             } else {
-                // Soft exponential decay prevents sharp click/buzz on transient Wi-Fi jitter
-                localLast *= 0.85
-                dst[i] = localLast
+                // Smooth packet-loss concealment: softly echo the last frame with fade instead of clicking to zero
+                if histValid && cFrames < 2 {
+                    let fade: Float = cFrames == 0 ? 0.72 : 0.42
+                    let rep = lastFrameSamples[histIdx] * fade
+                    histIdx += 1
+                    if histIdx == histLen {
+                        histIdx = 0
+                        cFrames += 1
+                    }
+                    localLast = rep
+                    raw = rep
+                } else {
+                    localLast *= 0.88
+                    raw = localLast
+                }
                 localUnderrun += 1
             }
+
+            // 1-pole DC blocker prevents sub-audible offset from eating speaker headroom
+            let dcOut = raw - dcPrevIn + dcCoeff * dcPrevOut
+            dcPrevIn = raw
+            dcPrevOut = dcOut
+
+            // Soft bass warmth shelf
+            bassLp += bassAlpha * (dcOut - bassLp)
+            let warmed = dcOut + bassBoost * bassLp
+
+            // Slow envelope follower for smooth gentle speech leveling (no pumping)
+            let absVal = warmed < 0 ? -warmed : warmed
+            let envCoeff: Float = absVal > envLevel ? 0.008 : 0.00045
+            envLevel += envCoeff * (absVal - envLevel)
+            var gain = baseGain
+            if envLevel > 0.012 && envLevel < 0.20 {
+                let desired = 0.20 / envLevel
+                gain = min(maxAutoGain, max(baseGain, desired * 0.68))
+            }
+
+            let boosted = warmed * gain
+            // Soft-knee tanh limiter prevents harsh clipping/buzz on the iPhone 13 Pro Max earpiece
+            let limited: Float
+            if boosted > 0.74 {
+                limited = 0.74 + 0.24 * tanhf((boosted - 0.74) / 0.24)
+            } else if boosted < -0.74 {
+                limited = -0.74 + 0.24 * tanhf((boosted + 0.74) / 0.24)
+            } else {
+                limited = boosted
+            }
+            dst[i] = max(-0.98, min(0.98, limited))
         }
 
         readIndex = localRead
         count = localCount
         lastSample = localLast
+        lastFrameIndex = histIdx
+        lastFrameValid = histValid
+        concealFramesUsed = cFrames
         underrunSamples = localUnderrun
-        // Only re-prime if genuinely dry for > 120ms so transient Wi-Fi jitter never stutters
-        if localUnderrun > ActorConstants.samplesPerFrame * 6 {
+        // Only re-prime if genuinely dry for > 160ms so transient Wi-Fi jitter never stutters
+        if localUnderrun > ActorConstants.samplesPerFrame * 8 {
             primed = false
             underrunSamples = 0
         }
@@ -3557,6 +3639,7 @@ final class PcmMicResampler {
     private var prevSample: Float = 0.0
     private var dcPrevIn: Float = 0.0
     private var dcPrevOut: Float = 0.0
+    private var agcEnv: Float = 0.06
     private var initialized: Bool = false
 
     func reset() {
@@ -3564,6 +3647,7 @@ final class PcmMicResampler {
         prevSample = 0.0
         dcPrevIn = 0.0
         dcPrevOut = 0.0
+        agcEnv = 0.06
         initialized = false
     }
 
@@ -3647,7 +3731,10 @@ final class PcmMicResampler {
         var pos = phase
         let maxPos = Double(frameCount)
         var peakAbs: Float = 0
-        let micGain: Float = 1.35
+        // Stronger mic gain + smart soft-knee AGC to compensate for iOS .voiceChat attenuation
+        // on iPhone 13 Pro Max while gating background hiss when silent.
+        let baseMicGain: Float = 2.6
+        let maxMicGain: Float = 4.0
         let useAntiAlias = step > 1.05
         while pos < maxPos {
             let raw: Float
@@ -3667,17 +3754,29 @@ final class PcmMicResampler {
             }
             let absRaw = raw < 0 ? -raw : raw
             if absRaw > peakAbs { peakAbs = absRaw }
-            // Gentle gain + soft knee limiter so quiet earpiece mics sound full without clipping
-            let boosted = raw * micGain
+
+            // Smooth AGC envelope (fast attack, slow release) ignores very quiet room hiss
+            var effectiveGain = baseMicGain
+            if absRaw > 0.004 {
+                let coeff: Float = absRaw > agcEnv ? 0.012 : 0.0006
+                agcEnv += coeff * (absRaw - agcEnv)
+                if agcEnv > 0.01 {
+                    let target = 0.28 / agcEnv
+                    effectiveGain = min(maxMicGain, max(baseMicGain, target))
+                }
+            }
+
+            let boosted = raw * effectiveGain
+            // Soft-knee tanh limiter prevents harsh clipping so ADPCM stays crisp and distortion-free
             let limited: Float
-            if boosted > 0.85 {
-                limited = 0.85 + 0.15 * Float(tanh(Double((boosted - 0.85) / 0.15)))
-            } else if boosted < -0.85 {
-                limited = -0.85 + 0.15 * Float(tanh(Double((boosted + 0.85) / 0.15)))
+            if boosted > 0.78 {
+                limited = 0.78 + 0.20 * tanhf((boosted - 0.78) / 0.20)
+            } else if boosted < -0.78 {
+                limited = -0.78 + 0.20 * tanhf((boosted + 0.78) / 0.20)
             } else {
                 limited = boosted
             }
-            let clamped = max(-1.0, min(1.0, limited))
+            let clamped = max(-0.98, min(0.98, limited))
             let intVal = Int16(clamped * 32767.0)
             let bits = UInt16(bitPattern: intVal)
             outBytes.append(UInt8(bits & 0xFF))
@@ -3923,6 +4022,8 @@ final class IosUdpAudioBridge {
         self.sourceNode = node
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: playbackFormat)
+        node.volume = 1.0
+        engine.mainMixerNode.outputVolume = 1.0
 
         stateLock.lock()
         sourceAttached = true

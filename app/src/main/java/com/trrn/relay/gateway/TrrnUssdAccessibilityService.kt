@@ -1,24 +1,24 @@
 package com.trrn.relay.gateway
 
-import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import android.telephony.SubscriptionManager
 import android.util.Log
-import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
+import android.util.Xml
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.xmlpull.v1.XmlPullParser
+import java.io.StringReader
 
 data class InteractiveUssdEvent(
     val requestId: String,
@@ -30,14 +30,30 @@ data class InteractiveUssdEvent(
     val canCancel: Boolean
 )
 
+private data class RootNodeBounds(val cx: Int, val cy: Int)
+
+private data class RootUssdSnapshot(
+    val message: String,
+    val hasEdit: Boolean,
+    val canCancel: Boolean,
+    val editCenter: RootNodeBounds?,
+    val positiveCenter: RootNodeBounds?,
+    val cancelCenter: RootNodeBounds?
+)
+
 /**
- * Coordinates interactive multi-step USSD sessions (e.g. *786#, banking/wallet menus)
- * between [GatewayForegroundService] and [TrrnUssdAccessibilityService].
+ * Pure-root interactive USSD session bridge (e.g. *786#, banking/wallet menus).
+ *
+ * Uses root `uiautomator dump` + `input tap`/`input text` directly so the app does NOT
+ * declare or require Android Accessibility permission at all — eliminating Android 14's
+ * "Restricted setting / harmful app" block completely.
  */
 object InteractiveUssdBridge {
     private const val TAG = "InteractiveUssdBridge"
+    private const val DUMP_PATH = "/data/local/tmp/trrn_ussd.xml"
 
-    @Volatile var serviceInstance: TrrnUssdAccessibilityService? = null
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile var isSessionActive: Boolean = false
     @Volatile var activeRequestId: String? = null
     @Volatile var activeCode: String = ""
@@ -45,31 +61,44 @@ object InteractiveUssdBridge {
     @Volatile var lastEmittedSignature: String = ""
     @Volatile var awaitingReplyResponse: Boolean = false
 
+    @Volatile private var rootPollJob: Job? = null
+    @Volatile private var lastRootSnapshot: RootUssdSnapshot? = null
+
     @Volatile var onEvent: ((InteractiveUssdEvent) -> Unit)? = null
     @Volatile var onLog: ((String) -> Unit)? = null
 
-    fun ensureAccessibilityEnabledViaRoot(context: Context): Boolean {
-        if (serviceInstance != null) return true
-        if (!RootShell.hasRoot()) return false
-        val pkg = context.packageName
-        val svc = "$pkg/$pkg.gateway.TrrnUssdAccessibilityService"
-        val cmd = """
-            SVC="$svc"
-            CUR="${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)"
-            case ":${'$'}CUR:" in
-              *":${'$'}SVC:"*) ;;
-              *)
-                if [ -z "${'$'}CUR" ] || [ "${'$'}CUR" = "null" ]; then
-                  settings put secure enabled_accessibility_services "${'$'}SVC" >/dev/null 2>&1 || true
-                else
-                  settings put secure enabled_accessibility_services "${'$'}CUR:${'$'}SVC" >/dev/null 2>&1 || true
-                fi
-              ;;
-            esac
-            settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
-        """.trimIndent()
-        val res = RootShell.exec(cmd, timeoutMs = 5_000L)
-        return res.ok
+    private val phoneDialogPackages = setOf(
+        "com.android.phone",
+        "com.android.server.telecom",
+        "com.mediatek.phone",
+        "com.mediatek.incallui",
+        "com.google.android.dialer",
+        "com.android.dialer",
+        "com.sh.smart.caller",
+        "com.transsion.dialer",
+        "com.samsung.android.incallui",
+        "com.oplus.phone",
+        "com.miui.phone"
+    )
+
+    private fun isPhoneDialogPackage(pkg: String): Boolean {
+        if (pkg.isEmpty()) return false
+        if (phoneDialogPackages.contains(pkg)) return true
+        return pkg.contains("com.android.phone") ||
+            pkg.contains("mediatek.phone") ||
+            pkg.contains("smart.caller") ||
+            pkg.contains("transsion.dialer") ||
+            pkg.contains("server.telecom")
+    }
+
+    private fun isCancelButtonLabel(raw: String): Boolean {
+        val t = raw.trim().lowercase()
+        return t == "cancel" || t == "close" || t == "dismiss" || t == "exit" || t == "no"
+    }
+
+    private fun isPositiveButtonLabel(raw: String): Boolean {
+        val t = raw.trim().lowercase()
+        return t == "send" || t == "ok" || t == "reply" || t == "submit" || t == "yes" || t == "next"
     }
 
     @SuppressLint("MissingPermission")
@@ -80,6 +109,9 @@ object InteractiveUssdBridge {
         simSlot: Int,
         requestId: String
     ) {
+        rootPollJob?.cancel()
+        rootPollJob = null
+        lastRootSnapshot = null
         activeRequestId = requestId
         activeCode = code
         activeSimSlot = simSlot
@@ -88,18 +120,7 @@ object InteractiveUssdBridge {
         isSessionActive = true
 
         scope.launch(Dispatchers.IO) {
-            if (serviceInstance == null) {
-                val enabled = ensureAccessibilityEnabledViaRoot(context)
-                if (enabled) {
-                    // Wait briefly for Android to bind the AccessibilityService
-                    repeat(16) {
-                        if (serviceInstance != null) return@repeat
-                        delay(100L)
-                    }
-                }
-            }
-
-            if (serviceInstance == null) {
+            if (!RootShell.hasRoot()) {
                 isSessionActive = false
                 activeRequestId = null
                 onEvent?.invoke(
@@ -108,7 +129,7 @@ object InteractiveUssdBridge {
                         code = code,
                         simSlot = simSlot,
                         state = "error",
-                        message = "Interactive USSD needs Accessibility permission. Grant Root (auto-enables) or enable \"Simple Call USSD Menu Bridge\" in Android Accessibility Settings.",
+                        message = "Grant Root permission on the Android phone to use interactive USSD menus.",
                         canReply = false,
                         canCancel = false
                     )
@@ -132,32 +153,269 @@ object InteractiveUssdBridge {
                     )
                 )
             } else {
-                onLog?.invoke("Interactive USSD launched for $code on SIM ${simSlot + 1}.")
+                onLog?.invoke("Interactive USSD launched via Root for $code on SIM ${simSlot + 1}.")
+                startRootPollLoop(scope, requestId, code, simSlot)
             }
         }
     }
 
+    private fun startRootPollLoop(
+        scope: CoroutineScope,
+        requestId: String,
+        code: String,
+        simSlot: Int
+    ) {
+        rootPollJob?.cancel()
+        rootPollJob = scope.launch(Dispatchers.IO) {
+            delay(650L)
+            val deadline = System.currentTimeMillis() + 58_000L
+            while (isSessionActive && activeRequestId == requestId && System.currentTimeMillis() < deadline) {
+                if (awaitingReplyResponse) {
+                    delay(450L)
+                }
+                val snap = dumpUssdDialogViaRoot()
+                if (!isSessionActive || activeRequestId != requestId) break
+
+                if (snap != null) {
+                    lastRootSnapshot = snap
+                    val sig = "${snap.hasEdit}|${snap.message}"
+                    if (sig != lastEmittedSignature) {
+                        lastEmittedSignature = sig
+                        awaitingReplyResponse = false
+                        val state = if (snap.hasEdit) "menu" else "response"
+                        if (!snap.hasEdit) {
+                            ioScope.launch {
+                                delay(450L)
+                                dismissRootDialog(snap)
+                                completeSession()
+                            }
+                        }
+                        onEvent?.invoke(
+                            InteractiveUssdEvent(
+                                requestId = requestId,
+                                code = code,
+                                simSlot = simSlot,
+                                state = state,
+                                message = snap.message,
+                                canReply = snap.hasEdit,
+                                canCancel = snap.canCancel
+                            )
+                        )
+                        if (!snap.hasEdit) break
+                    }
+                }
+                delay(450L)
+            }
+        }
+    }
+
+    private fun dumpUssdDialogViaRoot(): RootUssdSnapshot? {
+        val cmd = """
+            rm -f $DUMP_PATH
+            uiautomator dump --compressed $DUMP_PATH >/dev/null 2>&1 || true
+            if [ ! -s $DUMP_PATH ]; then
+              uiautomator dump $DUMP_PATH >/dev/null 2>&1 || true
+            fi
+            if [ -s $DUMP_PATH ]; then
+              cat $DUMP_PATH
+              rm -f $DUMP_PATH
+            fi
+        """.trimIndent()
+        val res = RootShell.exec(cmd, timeoutMs = 4_500L)
+        if (!res.ok) return null
+        val xml = res.output
+        val startIdx = xml.indexOf("<hierarchy")
+        if (startIdx < 0) return null
+        return parseUssdHierarchyXml(xml.substring(startIdx))
+    }
+
+    private fun parseUssdHierarchyXml(xml: String): RootUssdSnapshot? {
+        return runCatching {
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            parser.setInput(StringReader(xml))
+
+            var sawPhonePkg = false
+            var messageById = ""
+            val fallbackTexts = mutableListOf<String>()
+            val buttonTexts = mutableSetOf<String>()
+            var editTextVal = ""
+            var editCenter: RootNodeBounds? = null
+            var positiveCenter: RootNodeBounds? = null
+            var cancelCenter: RootNodeBounds? = null
+            var button1Center: RootNodeBounds? = null
+            var button2Center: RootNodeBounds? = null
+            var fallbackPositiveCenter: RootNodeBounds? = null
+
+            var eventType = parser.eventType
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                if (eventType == XmlPullParser.START_TAG && parser.name == "node") {
+                    val pkg = parser.getAttributeValue(null, "package")?.lowercase().orEmpty()
+                    if (isPhoneDialogPackage(pkg)) {
+                        sawPhonePkg = true
+                        val cls = parser.getAttributeValue(null, "class").orEmpty()
+                        val resId = parser.getAttributeValue(null, "resource-id").orEmpty()
+                        val text = parser.getAttributeValue(null, "text")?.trim().orEmpty()
+                        val clickable = parser.getAttributeValue(null, "clickable") == "true"
+                        val bounds = parseBoundsCenter(parser.getAttributeValue(null, "bounds"))
+
+                        val isEdit = cls.contains("EditText", ignoreCase = true) ||
+                            resId.endsWith(":id/input_field") ||
+                            resId.endsWith(":id/input")
+                        val isButton = cls.contains("Button", ignoreCase = true) && clickable
+
+                        if (isEdit) {
+                            if (editCenter == null && bounds != null) editCenter = bounds
+                            if (text.isNotEmpty()) editTextVal = text
+                        } else if (isButton) {
+                            val low = text.lowercase()
+                            if (low.isNotEmpty()) buttonTexts.add(low)
+                            if (resId == "android:id/button1" && bounds != null) button1Center = bounds
+                            if (resId == "android:id/button2" && bounds != null) button2Center = bounds
+                            if (isPositiveButtonLabel(text) && bounds != null) {
+                                positiveCenter = bounds
+                            } else if (isCancelButtonLabel(text) && bounds != null) {
+                                cancelCenter = bounds
+                            } else if (bounds != null) {
+                                fallbackPositiveCenter = bounds
+                            }
+                        } else if (text.isNotEmpty()) {
+                            if (resId == "android:id/message") {
+                                messageById = text
+                            } else {
+                                fallbackTexts.add(text)
+                            }
+                        }
+                    }
+                }
+                eventType = parser.next()
+            }
+
+            if (!sawPhonePkg) return null
+            val message = messageById.ifBlank {
+                fallbackTexts
+                    .filter { it != editTextVal && !buttonTexts.contains(it.lowercase()) }
+                    .distinct()
+                    .joinToString("\n")
+                    .trim()
+            }
+            if (message.isEmpty()) return null
+
+            val lowMsg = message.lowercase()
+            val isTransientLoading = editCenter == null && (
+                lowMsg.contains("ussd code running") ||
+                    lowMsg.contains("running...") ||
+                    lowMsg == "please wait" ||
+                    lowMsg == "please wait..."
+                )
+            if (isTransientLoading) return null
+
+            val finalPositive = positiveCenter ?: button1Center ?: fallbackPositiveCenter
+            val finalCancel = cancelCenter ?: button2Center
+            RootUssdSnapshot(
+                message = message,
+                hasEdit = editCenter != null,
+                canCancel = finalCancel != null,
+                editCenter = editCenter,
+                positiveCenter = finalPositive,
+                cancelCenter = finalCancel
+            )
+        }.getOrNull()
+    }
+
+    private fun parseBoundsCenter(raw: String?): RootNodeBounds? {
+        if (raw.isNullOrBlank()) return null
+        val nums = Regex("\\d+").findAll(raw).mapNotNull { it.value.toIntOrNull() }.toList()
+        if (nums.size < 4) return null
+        val cx = (nums[0] + nums[2]) / 2
+        val cy = (nums[1] + nums[3]) / 2
+        if (cx <= 0 || cy <= 0) return null
+        return RootNodeBounds(cx, cy)
+    }
+
+    private fun escapeInputTextForShell(raw: String): String {
+        val cleaned = raw.replace("\r", "").replace("\n", "")
+        val spaced = cleaned.replace(" ", "%s")
+        return spaced.replace("'", "'\\''")
+    }
+
+    private fun dismissRootDialog(snapshot: RootUssdSnapshot?) {
+        if (!RootShell.hasRoot()) return
+        val target = snapshot?.cancelCenter ?: snapshot?.positiveCenter
+        val cmd = if (target != null) {
+            "input tap ${target.cx} ${target.cy}"
+        } else {
+            "input keyevent 4"
+        }
+        RootShell.exec(cmd, timeoutMs = 3_000L)
+    }
+
     fun sendReply(replyText: String): Boolean {
-        val svc = serviceInstance ?: return false
-        if (!isSessionActive) return false
+        if (!isSessionActive || !RootShell.hasRoot()) return false
+        val reqId = activeRequestId ?: return false
+        val code = activeCode
+        val slot = activeSimSlot
         lastEmittedSignature = ""
         awaitingReplyResponse = true
-        return svc.submitReply(replyText)
+
+        ioScope.launch {
+            val snap = lastRootSnapshot?.takeIf { it.editCenter != null } ?: dumpUssdDialogViaRoot()
+            val edit = snap?.editCenter
+            if (edit == null) {
+                if (activeRequestId == reqId) {
+                    completeSession()
+                    onEvent?.invoke(
+                        InteractiveUssdEvent(
+                            requestId = reqId,
+                            code = code,
+                            simSlot = slot,
+                            state = "error",
+                            message = "Carrier menu closed or unavailable. Dial $code again.",
+                            canReply = false,
+                            canCancel = false
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            val escaped = escapeInputTextForShell(replyText)
+            RootShell.exec(
+                "input tap ${edit.cx} ${edit.cy}; sleep 0.2; input text '$escaped'",
+                timeoutMs = 4_000L
+            )
+
+            // Re-read button coordinates in case opening the keyboard shifted the dialog up.
+            val freshPositive = dumpUssdDialogViaRoot()?.positiveCenter ?: snap.positiveCenter
+            val submitCmd = freshPositive?.let {
+                "input tap ${it.cx} ${it.cy}"
+            } ?: "input keyevent 66"
+            RootShell.exec(submitCmd, timeoutMs = 3_000L)
+        }
+        return true
     }
 
     fun cancelSession() {
-        val svc = serviceInstance
         val hadActive = isSessionActive
+        val snap = lastRootSnapshot
+        rootPollJob?.cancel()
+        rootPollJob = null
+        lastRootSnapshot = null
         isSessionActive = false
         awaitingReplyResponse = false
         lastEmittedSignature = ""
         activeRequestId = null
-        if (hadActive && svc != null) {
-            svc.dismissActiveDialog()
+        if (hadActive && RootShell.hasRoot()) {
+            ioScope.launch {
+                dismissRootDialog(snap)
+            }
         }
     }
 
     fun completeSession() {
+        rootPollJob?.cancel()
+        rootPollJob = null
+        lastRootSnapshot = null
         isSessionActive = false
         awaitingReplyResponse = false
         lastEmittedSignature = ""
@@ -216,265 +474,5 @@ object InteractiveUssdBridge {
                     (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && id.contains(sub.subscriptionId.toString()))
             } ?: accounts.getOrNull(simSlot)
         }.getOrNull()
-    }
-}
-
-/**
- * Lightweight AccessibilityService that stays completely idle except during an active
- * interactive USSD session started from the paired iPhone (e.g., *786#).
- */
-class TrrnUssdAccessibilityService : AccessibilityService() {
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var lastDialogPackage: String? = null
-
-    private val allowedPackages = setOf(
-        "com.android.phone",
-        "com.android.server.telecom",
-        "com.mediatek.phone",
-        "com.mediatek.incallui",
-        "com.google.android.dialer",
-        "com.android.dialer",
-        "com.sh.smart.caller",
-        "com.transsion.dialer",
-        "com.samsung.android.incallui",
-        "com.oplus.phone",
-        "com.miui.phone"
-    )
-
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        InteractiveUssdBridge.serviceInstance = this
-    }
-
-    override fun onUnbind(intent: Intent?): Boolean {
-        if (InteractiveUssdBridge.serviceInstance === this) {
-            InteractiveUssdBridge.serviceInstance = null
-        }
-        return super.onUnbind(intent)
-    }
-
-    override fun onDestroy() {
-        if (InteractiveUssdBridge.serviceInstance === this) {
-            InteractiveUssdBridge.serviceInstance = null
-        }
-        super.onDestroy()
-    }
-
-    override fun onInterrupt() {
-        // Nothing to interrupt
-    }
-
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!InteractiveUssdBridge.isSessionActive) return
-        val pkg = event?.packageName?.toString()?.lowercase().orEmpty()
-        if (!isPhoneDialogPackage(pkg)) return
-        val root = rootInActiveWindow ?: event?.source ?: return
-        val rootPkg = root.packageName?.toString()?.lowercase().orEmpty()
-        if (rootPkg.isNotEmpty() && !isPhoneDialogPackage(rootPkg)) return
-        lastDialogPackage = rootPkg.ifEmpty { pkg }
-        inspectUssdWindow(root)
-    }
-
-    private fun isPhoneDialogPackage(pkg: String): Boolean {
-        if (pkg.isEmpty()) return false
-        if (allowedPackages.contains(pkg)) return true
-        return pkg.contains("com.android.phone") ||
-            pkg.contains("mediatek.phone") ||
-            pkg.contains("smart.caller") ||
-            pkg.contains("transsion.dialer") ||
-            pkg.contains("server.telecom")
-    }
-
-    private fun inspectUssdWindow(root: AccessibilityNodeInfo) {
-        val reqId = InteractiveUssdBridge.activeRequestId ?: return
-        val code = InteractiveUssdBridge.activeCode
-        val slot = InteractiveUssdBridge.activeSimSlot
-
-        val editNode = findEditableNode(root)
-        val buttons = mutableListOf<AccessibilityNodeInfo>()
-        collectButtons(root, buttons)
-
-        val messageText = extractDialogMessage(root, editNode, buttons).trim()
-        if (messageText.isEmpty()) return
-
-        val low = messageText.lowercase()
-        val isTransientLoading = editNode == null && (
-            low.contains("ussd code running") ||
-                low.contains("running...") ||
-                low == "please wait" ||
-                low == "please wait..."
-            )
-        if (isTransientLoading) return
-
-        val hasEdit = editNode != null
-        val hasCancel = buttons.any { isCancelButtonLabel(it.text?.toString().orEmpty()) } ||
-            findByViewId(root, "android:id/button2") != null
-
-        val signature = "$hasEdit|$messageText"
-        if (signature == InteractiveUssdBridge.lastEmittedSignature) return
-        InteractiveUssdBridge.lastEmittedSignature = signature
-        InteractiveUssdBridge.awaitingReplyResponse = false
-
-        val state = if (hasEdit) "menu" else "response"
-        if (!hasEdit) {
-            // Final message from carrier — auto-dismiss Android's dialog after forwarding
-            mainHandler.postDelayed({
-                if (!InteractiveUssdBridge.isSessionActive) return@postDelayed
-                dismissActiveDialog()
-                InteractiveUssdBridge.completeSession()
-            }, 450L)
-        }
-
-        InteractiveUssdBridge.onEvent?.invoke(
-            InteractiveUssdEvent(
-                requestId = reqId,
-                code = code,
-                simSlot = slot,
-                state = state,
-                message = messageText,
-                canReply = hasEdit,
-                canCancel = hasCancel
-            )
-        )
-    }
-
-    fun submitReply(replyText: String): Boolean {
-        val root = findActiveUssdRoot() ?: return false
-        val editNode = findEditableNode(root) ?: return false
-
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, replyText)
-        }
-        val setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        if (!setOk) {
-            // Focus first and retry once
-            editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        }
-
-        mainHandler.postDelayed({
-            val freshRoot = findActiveUssdRoot() ?: root
-            val positive = findPositiveButton(freshRoot)
-            positive?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        }, 120L)
-        return true
-    }
-
-    fun dismissActiveDialog() {
-        mainHandler.post {
-            val root = findActiveUssdRoot()
-            if (root != null) {
-                val cancelBtn = findCancelButton(root)
-                if (cancelBtn != null) {
-                    cancelBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    return@post
-                }
-                val okBtn = findPositiveButton(root)
-                if (okBtn != null) {
-                    okBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    return@post
-                }
-            }
-            performGlobalAction(GLOBAL_ACTION_BACK)
-        }
-    }
-
-    private fun findActiveUssdRoot(): AccessibilityNodeInfo? {
-        val active = rootInActiveWindow
-        if (active != null && isPhoneDialogPackage(active.packageName?.toString()?.lowercase().orEmpty())) {
-            return active
-        }
-        for (window in windows) {
-            val r = window.root ?: continue
-            val p = r.packageName?.toString()?.lowercase().orEmpty()
-            if (isPhoneDialogPackage(p)) return r
-        }
-        return active
-    }
-
-    private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        val cls = node.className?.toString().orEmpty()
-        if (node.isEditable || cls.contains("EditText", ignoreCase = true)) {
-            return node
-        }
-        for (i in 0 until node.childCount) {
-            val hit = findEditableNode(node.getChild(i))
-            if (hit != null) return hit
-        }
-        return null
-    }
-
-    private fun collectButtons(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
-        if (node == null) return
-        val cls = node.className?.toString().orEmpty()
-        if (node.isClickable && cls.contains("Button", ignoreCase = true)) {
-            out.add(node)
-        }
-        for (i in 0 until node.childCount) {
-            collectButtons(node.getChild(i), out)
-        }
-    }
-
-    private fun findByViewId(root: AccessibilityNodeInfo, id: String): AccessibilityNodeInfo? {
-        return runCatching { root.findAccessibilityNodeInfosByViewId(id)?.firstOrNull() }.getOrNull()
-    }
-
-    private fun findPositiveButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val buttons = mutableListOf<AccessibilityNodeInfo>()
-        collectButtons(root, buttons)
-        buttons.firstOrNull {
-            val t = it.text?.toString()?.trim()?.lowercase().orEmpty()
-            t == "send" || t == "ok" || t == "reply" || t == "submit" || t == "yes" || t == "next"
-        }?.let { return it }
-        return findByViewId(root, "android:id/button1")
-            ?: buttons.lastOrNull { !isCancelButtonLabel(it.text?.toString().orEmpty()) }
-    }
-
-    private fun findCancelButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val buttons = mutableListOf<AccessibilityNodeInfo>()
-        collectButtons(root, buttons)
-        buttons.firstOrNull { isCancelButtonLabel(it.text?.toString().orEmpty()) }?.let { return it }
-        return findByViewId(root, "android:id/button2")
-    }
-
-    private fun isCancelButtonLabel(raw: String): Boolean {
-        val t = raw.trim().lowercase()
-        return t == "cancel" || t == "close" || t == "dismiss" || t == "exit" || t == "no"
-    }
-
-    private fun extractDialogMessage(
-        root: AccessibilityNodeInfo,
-        editNode: AccessibilityNodeInfo?,
-        buttons: List<AccessibilityNodeInfo>
-    ): String {
-        val msgNode = findByViewId(root, "android:id/message")
-        val directMsg = msgNode?.text?.toString()?.trim().orEmpty()
-        if (directMsg.isNotEmpty()) return directMsg
-
-        val buttonTexts = buttons.mapNotNull { it.text?.toString()?.trim()?.lowercase() }.toSet()
-        val editText = editNode?.text?.toString()?.trim().orEmpty()
-        val parts = mutableListOf<String>()
-        collectTexts(root, buttonTexts, editText, parts)
-        return parts.distinct().joinToString("\n")
-    }
-
-    private fun collectTexts(
-        node: AccessibilityNodeInfo?,
-        buttonTexts: Set<String>,
-        editText: String,
-        out: MutableList<String>
-    ) {
-        if (node == null) return
-        val cls = node.className?.toString().orEmpty()
-        if (!cls.contains("Button", ignoreCase = true) && !cls.contains("EditText", ignoreCase = true) && !node.isEditable) {
-            val txt = node.text?.toString()?.trim().orEmpty()
-            if (txt.isNotEmpty() && txt != editText && !buttonTexts.contains(txt.lowercase())) {
-                out.add(txt)
-            }
-        }
-        for (i in 0 until node.childCount) {
-            collectTexts(node.getChild(i), buttonTexts, editText, out)
-        }
     }
 }
