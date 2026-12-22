@@ -1736,6 +1736,8 @@ struct IosSmsThreadView: View {
     @State private var didInitSim: Bool = false
     @State private var copiedMsgId: String? = nil
     @State private var replyingTo: SmsMessageEntry? = nil
+    @State private var showEmojiTray: Bool = false
+    @StateObject private var keyboardObserver = KeyboardHeightObserver()
     @FocusState private var composerFocused: Bool
 
     private var isNewCompose: Bool {
@@ -1826,7 +1828,9 @@ struct IosSmsThreadView: View {
                                     withAnimation(.easeOut(duration: 0.18)) {
                                         replyingTo = msg
                                     }
-                                    composerFocused = true
+                                    if !showEmojiTray {
+                                        composerFocused = true
+                                    }
                                 }
                             ) {
                                 HStack {
@@ -1850,7 +1854,9 @@ struct IosSmsThreadView: View {
                                                         withAnimation(.easeOut(duration: 0.18)) {
                                                             replyingTo = msg
                                                         }
-                                                        composerFocused = true
+                                                        if !showEmojiTray {
+                                                            composerFocused = true
+                                                        }
                                                     } label: {
                                                         Label("Reply", systemImage: "arrowshape.turn.up.left")
                                                     }
@@ -1914,6 +1920,7 @@ struct IosSmsThreadView: View {
                     .padding(14)
                 }
                 .onAppear {
+                    NotoEmojiStore.shared.prepareIfNeeded()
                     if !didInitSim {
                         messageSimSlot = client.selectedSimSlot
                         didInitSim = true
@@ -1931,6 +1938,7 @@ struct IosSmsThreadView: View {
                 }
                 .onDisappear {
                     replyingTo = nil
+                    showEmojiTray = false
                     let key = ActorClient.phoneMatchKey(activeAddress)
                     let resolved = key.isEmpty ? activeAddress : key
                     if client.activeThreadKey == resolved {
@@ -1942,6 +1950,20 @@ struct IosSmsThreadView: View {
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo(last.id, anchor: .bottom)
                         }
+                    }
+                }
+                .onChange(of: showEmojiTray) { opened in
+                    if opened, let last = threadMessages.last {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(last.id, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+                .onChange(of: composerFocused) { focused in
+                    if focused && showEmojiTray {
+                        showEmojiTray = false
                     }
                 }
             }
@@ -2010,12 +2032,41 @@ struct IosSmsThreadView: View {
                 }
                 .accessibilityLabel("Select SIM card for message")
 
-                TextField("Message", text: $draft)
-                    .focused($composerFocused)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(Color(.secondarySystemBackground))
-                    .cornerRadius(20)
+                HStack(spacing: 6) {
+                    Button {
+                        CallHaptics.controlTap()
+                        if showEmojiTray {
+                            showEmojiTray = false
+                            composerFocused = true
+                        } else {
+                            composerFocused = false
+                            showEmojiTray = true
+                        }
+                    } label: {
+                        Image(systemName: showEmojiTray ? "keyboard" : "face.smiling")
+                            .font(.system(size: 21, weight: .regular))
+                            .foregroundColor(showEmojiTray ? Color(red: 0.08, green: 0.50, blue: 0.24) : .secondary)
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showEmojiTray ? "Show keyboard" : "Show Android emojis")
+
+                    TextField("Message", text: $draft, axis: .vertical)
+                        .lineLimit(1...5)
+                        .focused($composerFocused)
+                        .simultaneousGesture(
+                            TapGesture().onEnded {
+                                if showEmojiTray {
+                                    showEmojiTray = false
+                                    composerFocused = true
+                                }
+                            }
+                        )
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemBackground))
+                .cornerRadius(20)
 
                 Button {
                     let target = activeAddress.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2024,8 +2075,10 @@ struct IosSmsThreadView: View {
                     guard !cleaned.isEmpty, !trimmedDraft.isEmpty else { return }
                     let body: String
                     if let replyMsg = replyingTo {
-                        let quoted = replyMsg.body.trimmingCharacters(in: .whitespacesAndNewlines)
-                        body = "\u{201C}\(quoted)\u{201D}\n\n\(trimmedDraft)"
+                        body = SmsReplyFormatter.formatQuotedSmsBody(
+                            quotedText: replyMsg.body,
+                            replyText: trimmedDraft
+                        )
                     } else {
                         body = draft
                     }
@@ -2045,6 +2098,20 @@ struct IosSmsThreadView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(Color(.systemBackground))
+
+            if showEmojiTray {
+                WhatsAppAndroidEmojiTray(
+                    trayHeight: keyboardObserver.trayContentHeight,
+                    onInsertEmoji: { emoji in
+                        draft.append(emoji)
+                    },
+                    onBackspace: {
+                        if !draft.isEmpty {
+                            draft.removeLast()
+                        }
+                    }
+                )
+            }
         }
         .navigationTitle(isNewCompose ? "New Message" : (client.contactName(for: activeAddress) ?? activeAddress))
         .navigationBarTitleDisplayMode(.inline)
