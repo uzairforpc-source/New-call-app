@@ -224,7 +224,20 @@ data class SignalingEnvelope(
     val blockedNumbers: List<String>? = null,
     val codec: String? = null, // "opus", "adpcm", or "pcm"
     val udpSessionKey: String? = null,
-    val securityHardened: Boolean? = null
+    val securityHardened: Boolean? = null,
+    val mobileDataEnabled: Boolean? = null,
+    val dataSimSlot: Int? = null,
+    val hotspotEnabled: Boolean? = null,
+    val wifiEnabled: Boolean? = null,
+    val bluetoothEnabled: Boolean? = null,
+    val airplaneModeEnabled: Boolean? = null,
+    val flashlightEnabled: Boolean? = null,
+    val ringerMode: String? = null,
+    val batteryPercent: Int? = null,
+    val batteryCharging: Boolean? = null,
+    val screenOn: Boolean? = null,
+    val controlAction: String? = null,
+    val controlValue: String? = null
 )
 
 @Serializable

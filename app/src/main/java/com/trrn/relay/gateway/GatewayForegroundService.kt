@@ -1136,7 +1136,7 @@ class GatewayForegroundService : Service() {
         )
     }
 
-    private fun ensureRelayAudioStarted(forceRestart: Boolean = false, preferDownlinkFirst: Boolean = false) {
+    private fun ensureRelayAudioStarted(forceRestart: Boolean = false, preferDownlinkFirst: Boolean = true) {
         if (!forceRestart && audioBridge.isCapturing()) {
             return
         }
@@ -1291,8 +1291,9 @@ class GatewayForegroundService : Service() {
                             delay(if (attempt == 1) 1200L else 1600L)
                             if (TelecomStateRegistry.callState.value != CallState.DIALING || !hasCallClientConnected() || androidLocalCallOnly) break
                             if (audioBridge.hasSilentCaptureWarning() || !audioBridge.isCapturingNonZero()) {
-                                appendLog("Pre-call audio still silent — restarting capture (attempt $attempt, VOICE_DOWNLINK first).")
-                                ensureRelayAudioStarted(forceRestart = true, preferDownlinkFirst = (attempt == 1))
+                                val useDownlink = (attempt == 1)
+                                appendLog("Pre-call audio still silent — restarting capture (attempt $attempt, ${if (useDownlink) "VOICE_DOWNLINK" else "VOICE_CALL fallback"}).")
+                                ensureRelayAudioStarted(forceRestart = true, preferDownlinkFirst = useDownlink)
                             } else {
                                 break
                             }
@@ -1311,10 +1312,11 @@ class GatewayForegroundService : Service() {
                         virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
                         audioRouteNote = virtualAudioRouter.lastRouteNote
                     )
-                    // Force restart if AudioRecord returned only silence during pre-call/dialing
+                    // Force restart if AudioRecord returned only silence during pre-call/dialing;
+                    // strictly prefer VOICE_DOWNLINK so Android room mic never leaks into iPhone earpiece.
                     ensureRelayAudioStarted(
                         forceRestart = audioBridge.hasSilentCaptureWarning() || !audioBridge.isCapturing(),
-                        preferDownlinkFirst = false
+                        preferDownlinkFirst = true
                     )
                     audioBridge.refreshUplinkVolume()
                 } else if (callState == CallState.ENDED || callState == CallState.FAILED || callState == CallState.IDLE) {
@@ -2339,6 +2341,29 @@ class GatewayForegroundService : Service() {
                     if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
                     silenceIncomingRinger(notifyPeer = false, source = "iPhone")
                 }
+                "REQUEST_DEVICE_STATE" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    serviceScope.launch(Dispatchers.IO) {
+                        val snap = DeviceControlHelper.getState(this@GatewayForegroundService)
+                        safeSend(conn, TrrnJson.encode(buildDeviceStateEnvelope(snap, env.requestId, true)))
+                    }
+                }
+                "DEVICE_CONTROL" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val action = env.controlAction.orEmpty()
+                    val value = env.controlValue
+                    val reqId = env.requestId
+                    serviceScope.launch(Dispatchers.IO) {
+                        val (ok, msg) = DeviceControlHelper.executeAction(this@GatewayForegroundService, action, value)
+                        appendLog("Remote control '$action'=${value ?: ""}: $msg")
+                        // Brief delay so Android settings/radios settle before reading updated state
+                        if (action != "find_phone" && action != "flashlight") {
+                            delay(450L)
+                        }
+                        val snap = DeviceControlHelper.getState(this@GatewayForegroundService, statusMessage = msg)
+                        broadcastSignaling(buildDeviceStateEnvelope(snap, reqId, ok))
+                    }
+                }
                 "RECORD_START" -> {
                     if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
                     val entry = callRecorder.start(
@@ -2485,6 +2510,32 @@ class GatewayForegroundService : Service() {
         override fun onStart() {
             appendLog("Waiting for Actor phone on same Wi-Fi or Hotspot")
         }
+    }
+
+    private fun buildDeviceStateEnvelope(
+        snap: DeviceControlSnapshot,
+        requestId: String?,
+        success: Boolean
+    ): SignalingEnvelope {
+        return SignalingEnvelope(
+            type = "DEVICE_STATE",
+            deviceId = _state.value.deviceId,
+            requestId = requestId,
+            success = success,
+            message = snap.message,
+            mobileDataEnabled = snap.mobileDataEnabled,
+            dataSimSlot = snap.dataSimSlot,
+            hotspotEnabled = snap.hotspotEnabled,
+            wifiEnabled = snap.wifiEnabled,
+            bluetoothEnabled = snap.bluetoothEnabled,
+            airplaneModeEnabled = snap.airplaneModeEnabled,
+            flashlightEnabled = snap.flashlightEnabled,
+            ringerMode = snap.ringerMode,
+            batteryPercent = snap.batteryPercent,
+            batteryCharging = snap.batteryCharging,
+            screenOn = snap.screenOn,
+            timestamp = System.currentTimeMillis()
+        )
     }
 
     companion object {

@@ -116,7 +116,7 @@ class GatewayAudioBridge(
     @SuppressLint("MissingPermission")
     fun startBridge(
         scope: CoroutineScope,
-        preferDownlinkFirst: Boolean = false,
+        preferDownlinkFirst: Boolean = true,
         onCapturedPcmFrame: (ByteArray) -> Unit
     ): AudioCapabilityReport {
         stopBridge()

@@ -292,6 +292,35 @@ struct SignalingEnvelope: Codable {
     var codec: String? = nil
     var udpSessionKey: String? = nil
     var securityHardened: Bool? = nil
+    var mobileDataEnabled: Bool? = nil
+    var dataSimSlot: Int? = nil
+    var hotspotEnabled: Bool? = nil
+    var wifiEnabled: Bool? = nil
+    var bluetoothEnabled: Bool? = nil
+    var airplaneModeEnabled: Bool? = nil
+    var flashlightEnabled: Bool? = nil
+    var ringerMode: String? = nil
+    var batteryPercent: Int? = nil
+    var batteryCharging: Bool? = nil
+    var screenOn: Bool? = nil
+    var controlAction: String? = nil
+    var controlValue: String? = nil
+}
+
+struct RemoteDeviceState: Equatable {
+    var mobileDataEnabled: Bool = false
+    var dataSimSlot: Int = 0
+    var hotspotEnabled: Bool = false
+    var wifiEnabled: Bool = false
+    var bluetoothEnabled: Bool = false
+    var airplaneModeEnabled: Bool = false
+    var flashlightEnabled: Bool = false
+    var ringerMode: String = "normal"
+    var batteryPercent: Int = -1
+    var batteryCharging: Bool = false
+    var screenOn: Bool = true
+    var lastStatusMessage: String? = nil
+    var lastUpdatedAt: Date? = nil
 }
 
 struct CallRecordingEntry: Codable, Identifiable, Equatable {

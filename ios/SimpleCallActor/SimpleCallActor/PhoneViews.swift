@@ -8,6 +8,32 @@ struct ActorRootView: View {
     @State private var dialNumber: String = ""
     @State private var pendingSmsAddress: String? = nil
     @State private var isKeypadExpanded: Bool = true
+    @State private var isInsideSmsThread: Bool = false
+
+    private func selectTab(_ index: Int) {
+        if index == 2 && selectedTab == 2 {
+            CallHaptics.controlTap()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isKeypadExpanded.toggle()
+            }
+            return
+        }
+        guard selectedTab != index else { return }
+        CallHaptics.controlTap()
+        selectedTab = index
+        if index == 0 {
+            client.markRecentsSeen()
+            client.syncCallLog()
+        } else if index == 3 {
+            client.markMessagesRead()
+            client.syncMessages()
+        } else if index == 5 {
+            client.requestDeviceState()
+        }
+        if index != 3 {
+            isInsideSmsThread = false
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -19,87 +45,64 @@ struct ActorRootView: View {
                 } else if !client.isBound {
                     IosPairingScreen(client: client)
                 } else {
-                    TabView(selection: $selectedTab) {
-                        IosRecentsView(client: client) { number, slot in
-                            client.selectSimSlot(slot)
-                            dialNumber = number
-                            client.placeCall(number)
-                        }
-                        .tabItem {
-                            Image(systemName: "clock.fill")
-                            Text("Recents")
-                        }
-                        .badge(client.missedCallsCount)
-                        .tag(0)
-
-                        IosContactsView(
-                            client: client,
-                            onCall: { number in
-                                dialNumber = number
-                                client.placeCall(number)
-                            },
-                            onMessage: { number in
-                                pendingSmsAddress = number
-                                selectedTab = 3
-                            }
-                        )
-                        .tabItem {
-                            Image(systemName: "person.crop.circle.fill")
-                            Text("Contacts")
-                        }
-                        .tag(1)
-
-                        IosKeypadView(
-                            client: client,
-                            dialNumber: $dialNumber,
-                            isKeypadExpanded: $isKeypadExpanded,
-                            onMessage: { number in
-                                pendingSmsAddress = number
-                                selectedTab = 3
-                            }
-                        )
-                        .background(
-                            TabBarReselectObserver(targetIndex: 2) {
-                                CallHaptics.controlTap()
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    isKeypadExpanded.toggle()
+                    VStack(spacing: 0) {
+                        ZStack {
+                            switch selectedTab {
+                            case 0:
+                                IosRecentsView(client: client) { number, slot in
+                                    client.selectSimSlot(slot)
+                                    dialNumber = number
+                                    client.placeCall(number)
                                 }
+                            case 1:
+                                IosContactsView(
+                                    client: client,
+                                    onCall: { number in
+                                        dialNumber = number
+                                        client.placeCall(number)
+                                    },
+                                    onMessage: { number in
+                                        pendingSmsAddress = number
+                                        selectTab(3)
+                                    }
+                                )
+                            case 3:
+                                IosMessagesView(
+                                    client: client,
+                                    openAddress: $pendingSmsAddress,
+                                    isInThread: $isInsideSmsThread
+                                )
+                            case 4:
+                                IosSettingsView(client: client)
+                            case 5:
+                                IosControlView(client: client)
+                            default:
+                                IosKeypadView(
+                                    client: client,
+                                    dialNumber: $dialNumber,
+                                    isKeypadExpanded: $isKeypadExpanded,
+                                    onMessage: { number in
+                                        pendingSmsAddress = number
+                                        selectTab(3)
+                                    }
+                                )
                             }
-                        )
-                        .tabItem {
-                            Image(systemName: isKeypadExpanded ? "circle.grid.3x3.fill" : "chevron.up.circle.fill")
-                            Text("Keypad")
                         }
-                        .tag(2)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        IosMessagesView(client: client, openAddress: $pendingSmsAddress)
-                            .tabItem {
-                                Image(systemName: "message.fill")
-                                Text("Messages")
-                            }
-                            .badge(client.unreadMessagesCount)
-                            .tag(3)
-
-                        IosSettingsView(client: client)
-                            .tabItem {
-                                Image(systemName: "gearshape.fill")
-                                Text("Settings")
-                            }
-                            .tag(4)
-                    }
-                    .tint(Color(red: 0.20, green: 0.78, blue: 0.35))
-                    .onChange(of: selectedTab) { next in
-                        if next == 0 {
-                            client.markRecentsSeen()
-                            client.syncCallLog()
-                        } else if next == 3 {
-                            client.markMessagesRead()
-                            client.syncMessages()
+                        if !(selectedTab == 3 && isInsideSmsThread) {
+                            ActorBottomTabBar(
+                                selectedTab: selectedTab,
+                                isKeypadExpanded: isKeypadExpanded,
+                                missedBadge: client.missedCallsCount,
+                                messagesBadge: client.unreadMessagesCount,
+                                onSelect: selectTab
+                            )
                         }
                     }
                     .onChange(of: client.requestedTab) { next in
                         if let next {
-                            selectedTab = next
+                            selectTab(next)
                             client.requestedTab = nil
                         }
                     }
@@ -120,7 +123,7 @@ struct ActorRootView: View {
                         onOpenThread: {
                             let target = bubble.address
                             client.dismissReplyBubble()
-                            selectedTab = 3
+                            selectTab(3)
                             client.requestedThreadAddress = target
                         },
                         onCopyOtp: { code in
@@ -968,57 +971,77 @@ struct IosKeypadView: View {
     }
 }
 
-/// Detects re-tapping an already-selected UITabBar item (e.g., Keypad tab toggles shrink/expand)
-/// so no extra collapse button is needed next to the Call button.
-private struct TabBarReselectObserver: UIViewControllerRepresentable {
-    let targetIndex: Int
-    let onReselect: () -> Void
+/// Reliable 6-tab bottom bar replacing SwiftUI's UITabBarController wrapper so all tabs
+/// (including Settings and Control) stay directly reachable with zero delegate hijacking.
+private struct ActorBottomTabBar: View {
+    let selectedTab: Int
+    let isKeypadExpanded: Bool
+    let missedBadge: Int
+    let messagesBadge: Int
+    let onSelect: (Int) -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(targetIndex: targetIndex, onReselect: onReselect)
+    private let activeColor = Color(red: 0.20, green: 0.78, blue: 0.35)
+
+    private struct TabItemMeta {
+        let index: Int
+        let title: String
+        let icon: String
+        let badge: Int
     }
 
-    func makeUIViewController(context: Context) -> ObserverVC {
-        let vc = ObserverVC()
-        vc.coordinator = context.coordinator
-        return vc
+    private var items: [TabItemMeta] {
+        [
+            TabItemMeta(index: 0, title: "Recents", icon: "clock.fill", badge: missedBadge),
+            TabItemMeta(index: 1, title: "Contacts", icon: "person.crop.circle.fill", badge: 0),
+            TabItemMeta(index: 2, title: "Keypad", icon: isKeypadExpanded ? "circle.grid.3x3.fill" : "chevron.up.circle.fill", badge: 0),
+            TabItemMeta(index: 3, title: "Messages", icon: "message.fill", badge: messagesBadge),
+            TabItemMeta(index: 4, title: "Settings", icon: "gearshape.fill", badge: 0),
+            TabItemMeta(index: 5, title: "Control", icon: "slider.horizontal.3", badge: 0)
+        ]
     }
 
-    func updateUIViewController(_ uiViewController: ObserverVC, context: Context) {
-        context.coordinator.targetIndex = targetIndex
-        context.coordinator.onReselect = onReselect
-    }
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 0) {
+                ForEach(items, id: \.index) { item in
+                    let isSelected = selectedTab == item.index
+                    Button {
+                        onSelect(item.index)
+                    } label: {
+                        VStack(spacing: 3) {
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: item.icon)
+                                    .font(.system(size: 19, weight: isSelected ? .semibold : .regular))
+                                    .frame(height: 22)
 
-    final class ObserverVC: UIViewController {
-        weak var coordinator: Coordinator?
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            if let tbc = tabBarController, tbc.delegate !== coordinator {
-                coordinator?.previousDelegate = tbc.delegate
-                tbc.delegate = coordinator
+                                if item.badge > 0 {
+                                    Text(item.badge > 99 ? "99+" : "\(item.badge)")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.red)
+                                        .clipShape(Capsule())
+                                        .offset(x: 10, y: -4)
+                                }
+                            }
+                            Text(item.title)
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .foregroundColor(isSelected ? activeColor : Color(.secondaryLabel))
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 7)
+                        .padding(.bottom, 5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.title)
+                }
             }
-        }
-    }
-
-    final class Coordinator: NSObject, UITabBarControllerDelegate {
-        var targetIndex: Int
-        var onReselect: () -> Void
-        weak var previousDelegate: UITabBarControllerDelegate?
-
-        init(targetIndex: Int, onReselect: @escaping () -> Void) {
-            self.targetIndex = targetIndex
-            self.onReselect = onReselect
-        }
-
-        func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
-            if let idx = tabBarController.viewControllers?.firstIndex(of: viewController),
-               idx == targetIndex,
-               tabBarController.selectedIndex == targetIndex {
-                onReselect()
-                return false
-            }
-            return previousDelegate?.tabBarController?(tabBarController, shouldSelect: viewController) ?? true
+            .background(Color(.systemBackground).ignoresSafeArea(edges: .bottom))
         }
     }
 }
@@ -1476,6 +1499,7 @@ private struct SmsThread: Identifiable {
 struct IosMessagesView: View {
     @ObservedObject var client: ActorClient
     @Binding var openAddress: String?
+    @Binding var isInThread: Bool
 
     @State private var searchText = ""
     @State private var showOtpOnly = false
@@ -1640,6 +1664,7 @@ struct IosMessagesView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
 
                 // Persistent bottom search bar (iOS Messages style)
                 HStack(spacing: 8) {
@@ -1673,6 +1698,10 @@ struct IosMessagesView: View {
                 client.markMessagesRead()
                 client.syncMessages()
                 applyPendingNavigation()
+                isInThread = !navPath.isEmpty
+            }
+            .onChange(of: navPath) { nextPath in
+                isInThread = !nextPath.isEmpty
             }
             .onChange(of: client.requestedCompose) { next in
                 if next {
@@ -2181,13 +2210,13 @@ private struct SwipeToReplySmsRow<Content: View>: View {
         }
         .contentShape(Rectangle())
         .simultaneousGesture(
-            DragGesture(minimumDistance: 16, coordinateSpace: .local)
+            DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onChanged { value in
                     guard enabled else { return }
                     let dx = value.translation.width
                     let dy = value.translation.height
-                    // Ignore vertical scrolls and left swipes
-                    guard dx > 0, dx > abs(dy) * 1.35 else {
+                    // Strictly ignore vertical/diagonal scrolls and left swipes
+                    guard dx > 0, dx > abs(dy) * 2.0 else {
                         if dragOffset > 0 && abs(dy) > abs(dx) {
                             withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
                                 dragOffset = 0

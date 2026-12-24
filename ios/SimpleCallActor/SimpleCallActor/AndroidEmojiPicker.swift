@@ -96,8 +96,8 @@ enum WhatsAppEmojiCategory: Int, CaseIterable, Identifiable {
     }
 }
 
-/// Loads bundled Google Android Noto Color Emoji metadata and slices crisp 32x32 tiles
-/// on demand from `noto_emoji_sheet_32.png` (2108x2108, 34 px cell pitch with 1 px margin).
+/// Loads bundled WhatsApp/Apple-style emoji metadata and slices crisp 32x32 tiles
+/// on demand from `whatsapp_emoji_sheet_32.png` (2108x2108, 34 px cell pitch with 1 px margin).
 final class NotoEmojiStore: ObservableObject {
     static let shared = NotoEmojiStore()
 
@@ -140,7 +140,7 @@ final class NotoEmojiStore: ObservableObject {
             guard let self else { return }
 
             var loadedEntries: [NotoEmojiEntry] = []
-            if let jsonUrl = Bundle.main.url(forResource: "noto_emoji_catalog", withExtension: "json"),
+            if let jsonUrl = Bundle.main.url(forResource: "whatsapp_emoji_catalog", withExtension: "json"),
                let data = try? Data(contentsOf: jsonUrl),
                let decoded = try? JSONDecoder().decode([NotoEmojiEntry].self, from: data) {
                 loadedEntries = decoded
@@ -159,7 +159,7 @@ final class NotoEmojiStore: ObservableObject {
             }
 
             var cg: CGImage? = nil
-            if let imgUrl = Bundle.main.url(forResource: "noto_emoji_sheet_32", withExtension: "png"),
+            if let imgUrl = Bundle.main.url(forResource: "whatsapp_emoji_sheet_32", withExtension: "png"),
                let img = UIImage(contentsOfFile: imgUrl.path) {
                 cg = img.cgImage
             }
@@ -368,7 +368,7 @@ struct WhatsAppAndroidEmojiTray: View {
             if !store.isReady {
                 VStack(spacing: 8) {
                     ProgressView()
-                    Text("Loading Android Noto Emojis...")
+                    Text("Loading WhatsApp Emojis...")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -455,7 +455,7 @@ struct WhatsAppAndroidEmojiTray: View {
 
             Spacer()
 
-            Text("Android Noto Emojis")
+            Text("WhatsApp Emojis")
                 .font(.caption2.weight(.medium))
                 .foregroundColor(.secondary.opacity(0.75))
 
@@ -516,7 +516,7 @@ struct WhatsAppAndroidEmojiTray: View {
                     Image(systemName: "magnifyingglass")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    TextField("Search Android emojis", text: $searchQuery)
+                    TextField("Search WhatsApp emojis", text: $searchQuery)
                         .focused($searchFocused)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)

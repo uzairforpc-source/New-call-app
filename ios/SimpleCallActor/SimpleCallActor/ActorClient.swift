@@ -108,6 +108,8 @@ final class ActorClient: ObservableObject {
     @Published var blockedNumbers: [String] = []
     @Published var activeAudioCodec: String = "opus"
     @Published var securityHardened: Bool = true
+    @Published var remoteDeviceState: RemoteDeviceState = RemoteDeviceState()
+    @Published var deviceControlBusy: Bool = false
 
     var isInCall: Bool {
         callState == .dialing || callState == .ringing || callState == .active
@@ -1153,6 +1155,46 @@ final class ActorClient: ObservableObject {
             return
         }
         sendDeltaCallLogRequest()
+    }
+
+    func requestDeviceState() {
+        guard connectionState == .connected else { return }
+        sendEnvelope(
+            SignalingEnvelope(
+                type = "REQUEST_DEVICE_STATE",
+                deviceId: deviceId,
+                requestId: UUID().uuidString
+            )
+        )
+    }
+
+    func sendDeviceControl(action: String, value: String? = nil) {
+        guard connectionState == .connected else {
+            remoteDeviceState.lastStatusMessage = "Not connected to Android phone."
+            return
+        }
+        deviceControlBusy = true
+        sendEnvelope(
+            SignalingEnvelope(
+                type = "DEVICE_CONTROL",
+                deviceId: deviceId,
+                requestId: UUID().uuidString,
+                controlAction: action,
+                controlValue: value
+            )
+        )
+    }
+
+    func syncAllNow() {
+        guard connectionState == .connected else {
+            remoteDeviceState.lastStatusMessage = "Connect to your Android phone first to sync."
+            return
+        }
+        importFromActualPhone()
+        syncMessages()
+        syncCallLog()
+        requestDeviceState()
+        remoteDeviceState.lastStatusMessage = "Syncing contacts, messages, call log & device status..."
     }
 
     func markMessagesRead() {
@@ -2347,6 +2389,24 @@ final class ActorClient: ObservableObject {
                 blockedNumbers = list
                 defaults.set(list, forKey: Keys.blockedNumbers)
             }
+
+        case "DEVICE_STATE":
+            deviceControlBusy = false
+            var updated = remoteDeviceState
+            if let v = env.mobileDataEnabled { updated.mobileDataEnabled = v }
+            if let v = env.dataSimSlot { updated.dataSimSlot = v }
+            if let v = env.hotspotEnabled { updated.hotspotEnabled = v }
+            if let v = env.wifiEnabled { updated.wifiEnabled = v }
+            if let v = env.bluetoothEnabled { updated.bluetoothEnabled = v }
+            if let v = env.airplaneModeEnabled { updated.airplaneModeEnabled = v }
+            if let v = env.flashlightEnabled { updated.flashlightEnabled = v }
+            if let v = env.ringerMode { updated.ringerMode = v }
+            if let v = env.batteryPercent { updated.batteryPercent = v }
+            if let v = env.batteryCharging { updated.batteryCharging = v }
+            if let v = env.screenOn { updated.screenOn = v }
+            if let msg = env.message, !msg.isEmpty { updated.lastStatusMessage = msg }
+            updated.lastUpdatedAt = Date()
+            remoteDeviceState = updated
 
         case "SMS_RECEIVED":
             let from = env.from ?? "Message"
