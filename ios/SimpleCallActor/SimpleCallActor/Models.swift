@@ -687,6 +687,32 @@ final class OpusCodec {
         #endif
     }
 
+    /// Synthesizes one smooth 20 ms concealment frame using Opus decoder vocal-tract state.
+    func decodeLossConcealment() -> Data {
+        #if canImport(Copus)
+        decLock.lock()
+        defer { decLock.unlock() }
+        guard let dec = decoder else { return Data() }
+
+        let decodedSamples: Int32 = decPcm.withUnsafeMutableBufferPointer { outPtr in
+            guard let outBase = outPtr.baseAddress else { return -1 }
+            return opus_decode(dec, nil, 0, outBase, frameSamples, 0)
+        }
+        guard decodedSamples > 0 else { return Data() }
+
+        let totalShorts = Int(decodedSamples * channels)
+        var out = [UInt8](repeating: 0, count: totalShorts * 2)
+        for i in 0..<totalShorts {
+            let bits = UInt16(bitPattern: decPcm[i])
+            out[i * 2] = UInt8(bits & 0xFF)
+            out[i * 2 + 1] = UInt8((bits >> 8) & 0xFF)
+        }
+        return Data(out)
+        #else
+        return Data()
+        #endif
+    }
+
     func reset() {
         #if canImport(Copus)
         encLock.lock()
@@ -800,5 +826,10 @@ final class UdpAudioCipher {
         }
         guard !pcm.isEmpty else { return nil }
         return (sequence, pcm)
+    }
+
+    func concealFrame() -> Data? {
+        let plc = opusCodec.decodeLossConcealment()
+        return plc.isEmpty ? nil : plc
     }
 }

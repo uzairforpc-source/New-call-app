@@ -1,8 +1,10 @@
 package com.trrn.relay.gateway
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import java.io.BufferedInputStream
@@ -18,9 +20,9 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /**
- * Streams Android screen frames and injects touch/key/text input via persistent
- * root shells so mirroring starts hands-free without Android 14 MediaProjection
- * confirmation dialogs.
+ * Streams Android screen frames at low latency and injects touch/key/text input via
+ * persistent root shells. Uses raw RGBA framebuffer streaming (with seamless PNG fallback)
+ * and keeps the Android screen awake for fluent remote touch & on-screen keyboard control.
  */
 class ScreenMirrorManager(private val context: Context) {
 
@@ -31,27 +33,28 @@ class ScreenMirrorManager(private val context: Context) {
         val jpegQuality: Int,
         val frameIntervalMs: Long
     ) {
-        SMOOTH("smooth", 1, 560, 58, 55L),
-        BALANCED("balanced", 2, 400, 46, 120L),
-        SAVER("saver", 3, 280, 36, 250L);
+        SMOOTH("smooth", 1, 960, 56, 20L),
+        BALANCED("balanced", 2, 640, 48, 60L),
+        SAVER("saver", 3, 400, 38, 160L);
 
         companion object {
             fun fromString(raw: String?): Quality = when (raw?.lowercase()) {
-                "smooth" -> SMOOTH
+                "balanced" -> BALANCED
                 "saver" -> SAVER
-                else -> BALANCED
+                else -> SMOOTH
             }
         }
     }
 
     private val running = AtomicBoolean(false)
-    private val qualityRef = AtomicReference(Quality.BALANCED)
+    private val qualityRef = AtomicReference(Quality.SMOOTH)
     private val seqCounter = AtomicInteger(0)
 
     @Volatile private var captureThread: Thread? = null
     @Volatile private var captureProcess: Process? = null
     @Volatile private var inputProcess: Process? = null
     @Volatile private var inputWriter: OutputStreamWriter? = null
+    @Volatile private var screenWakeLock: PowerManager.WakeLock? = null
     @Volatile private var lastScreenWidth: Int = 1080
     @Volatile private var lastScreenHeight: Int = 2400
 
@@ -82,6 +85,7 @@ class ScreenMirrorManager(private val context: Context) {
         refreshDisplayMetrics()
 
         if (running.getAndSet(true)) {
+            acquireScreenWakeLock()
             val (w, h) = currentScreenSize
             onStateChanged(true, w, h, "Screen mirror active (${qualityRef.get().id}).")
             return
@@ -94,9 +98,15 @@ class ScreenMirrorManager(private val context: Context) {
             return
         }
 
+        acquireScreenWakeLock()
+        prewarmInputShellAndWakeIfNeeded()
+
         seqCounter.set(0)
         val t = Thread({
             var proc: Process? = null
+            var reusableRowBuf = ByteArray(0)
+            var reusableOutPixels = IntArray(0)
+            var reusableBitmap: Bitmap? = null
             try {
                 proc = ProcessBuilder("su")
                     .redirectErrorStream(false)
@@ -104,34 +114,55 @@ class ScreenMirrorManager(private val context: Context) {
                 captureProcess = proc
 
                 val writer = OutputStreamWriter(proc.outputStream, Charsets.UTF_8)
-                val bis = BufferedInputStream(proc.inputStream, 65536)
+                val bis = BufferedInputStream(proc.inputStream, 131072)
 
-                // Single persistent root shell loop using deterministic length-prefixed PNG framing
+                // Persistent root loop supporting zero-PNG-overhead RAW capture with instant PNG fallback
                 writer.write(
-                    "TMP=\"/data/local/tmp/.trrn_mirror.png\"\n" +
+                    "RAW_F=\"/data/local/tmp/.trrn_mirror.raw\"\n" +
+                        "PNG_F=\"/data/local/tmp/.trrn_mirror.png\"\n" +
                         "while IFS= read -r CMD; do\n" +
                         "  [ \"\$CMD\" = \"STOP\" ] && break\n" +
-                        "  if screencap -p \"\$TMP\" 2>/dev/null; then\n" +
-                        "    SZ=\$(wc -c < \"\$TMP\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
-                        "    [ -z \"\$SZ\" ] && SZ=\$(stat -c %s \"\$TMP\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
-                        "    [ -z \"\$SZ\" ] && SZ=0\n" +
-                        "    printf \"FRAME %s\\n\" \"\$SZ\"\n" +
-                        "    cat \"\$TMP\"\n" +
+                        "  if [ \"\$CMD\" = \"RAW\" ]; then\n" +
+                        "    if screencap \"\$RAW_F\" 2>/dev/null; then\n" +
+                        "      SZ=\$(wc -c < \"\$RAW_F\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
+                        "      [ -z \"\$SZ\" ] && SZ=\$(stat -c %s \"\$RAW_F\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
+                        "      [ -z \"\$SZ\" ] && SZ=0\n" +
+                        "      printf \"RAW %s\\n\" \"\$SZ\"\n" +
+                        "      cat \"\$RAW_F\"\n" +
+                        "    else\n" +
+                        "      printf \"ERR 0\\n\"\n" +
+                        "    fi\n" +
                         "  else\n" +
-                        "    printf \"ERR 0\\n\"\n" +
+                        "    if screencap -p \"\$PNG_F\" 2>/dev/null; then\n" +
+                        "      SZ=\$(wc -c < \"\$PNG_F\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
+                        "      [ -z \"\$SZ\" ] && SZ=\$(stat -c %s \"\$PNG_F\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
+                        "      [ -z \"\$SZ\" ] && SZ=0\n" +
+                        "      printf \"PNG %s\\n\" \"\$SZ\"\n" +
+                        "      cat \"\$PNG_F\"\n" +
+                        "    else\n" +
+                        "      printf \"ERR 0\\n\"\n" +
+                        "    fi\n" +
                         "  fi\n" +
                         "done\n" +
-                        "rm -f \"\$TMP\"\n"
+                        "rm -f \"\$RAW_F\" \"\$PNG_F\"\n"
                 )
                 writer.flush()
 
                 var announced = false
+                var useRawCapture = true
                 var consecutiveErrors = 0
-                val jpegOut = ByteArrayOutputStream(48 * 1024)
+                var loopCounter = 0
+                val jpegOut = ByteArrayOutputStream(64 * 1024)
+                val hdrBuf = ByteArray(12)
 
                 while (running.get() && !Thread.currentThread().isInterrupted) {
                     val frameStart = System.currentTimeMillis()
-                    writer.write("NEXT\n")
+                    loopCounter++
+                    if (loopCounter % 15 == 1) {
+                        ensureScreenAwakeDuringMirror()
+                    }
+
+                    writer.write(if (useRawCapture) "RAW\n" else "PNG\n")
                     writer.flush()
 
                     val headerLine = readAsciiLine(bis) ?: break
@@ -139,9 +170,12 @@ class ScreenMirrorManager(private val context: Context) {
                     val tag = parts.getOrNull(0).orEmpty()
                     val payloadSize = parts.getOrNull(1)?.toIntOrNull() ?: 0
 
-                    if (tag != "FRAME" || payloadSize <= 0 || payloadSize > 16 * 1024 * 1024) {
-                        if (payloadSize > 0 && payloadSize <= 16 * 1024 * 1024) {
-                            skipFully(bis, payloadSize)
+                    if ((tag != "RAW" && tag != "PNG") || payloadSize <= 0 || payloadSize > 64 * 1024 * 1024) {
+                        if (payloadSize > 0 && payloadSize <= 64 * 1024 * 1024) {
+                            skipFully(bis, payloadSize.toLong())
+                        }
+                        if (tag == "RAW") {
+                            useRawCapture = false
                         }
                         consecutiveErrors++
                         if (consecutiveErrors >= 8) {
@@ -149,60 +183,142 @@ class ScreenMirrorManager(private val context: Context) {
                             onStateChanged(false, w, h, "Could not capture Android screen.")
                             break
                         }
-                        Thread.sleep(150L)
+                        Thread.sleep(60L)
                         continue
                     }
-
-                    val pngBytes = ByteArray(payloadSize)
-                    readFully(bis, pngBytes, payloadSize)
-                    consecutiveErrors = 0
 
                     val q = qualityRef.get()
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, bounds)
-                    val origW = bounds.outWidth
-                    val origH = bounds.outHeight
-                    if (origW <= 0 || origH <= 0) {
-                        continue
-                    }
-                    lastScreenWidth = origW
-                    lastScreenHeight = origH
+                    var origW = 0
+                    var origH = 0
+                    var encodedOk = false
 
-                    val maxOrig = maxOf(origW, origH)
-                    var sample = 1
-                    while (maxOrig / (sample * 2) >= q.targetMaxDim) {
-                        sample *= 2
-                    }
+                    if (tag == "RAW") {
+                        if (payloadSize < 24) {
+                            skipFully(bis, payloadSize.toLong())
+                            useRawCapture = false
+                            continue
+                        }
+                        readFully(bis, hdrBuf, 12)
+                        val rawW = readLeInt(hdrBuf, 0)
+                        val rawH = readLeInt(hdrBuf, 4)
+                        val rawFmt = readLeInt(hdrBuf, 8)
+                        val pixelBytes = rawW.toLong() * rawH.toLong() * 4L
+                        val hdrBytes = payloadSize.toLong() - pixelBytes
 
-                    val decodeOpts = BitmapFactory.Options().apply {
-                        inSampleSize = sample
-                        inPreferredConfig = Bitmap.Config.RGB_565
-                    }
-                    val decoded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, decodeOpts)
-                        ?: continue
+                        if (rawW !in 120..4096 || rawH !in 120..4096 || rawFmt != 1 || (hdrBytes != 12L && hdrBytes != 16L)) {
+                            skipFully(bis, (payloadSize - 12).toLong())
+                            useRawCapture = false
+                            continue
+                        }
+                        if (hdrBytes == 16L) {
+                            skipFully(bis, 4L)
+                        }
 
-                    var scaled: Bitmap? = null
-                    val targetBitmap = try {
-                        val curMax = maxOf(decoded.width, decoded.height)
-                        if (curMax > q.targetMaxDim + 80) {
-                            val ratio = q.targetMaxDim.toFloat() / curMax.toFloat()
-                            val tw = (decoded.width * ratio).roundToInt().coerceAtLeast(120)
-                            val th = (decoded.height * ratio).roundToInt().coerceAtLeast(120)
-                            scaled = Bitmap.createScaledBitmap(decoded, tw, th, true)
-                            scaled
-                        } else {
+                        origW = rawW
+                        origH = rawH
+                        lastScreenWidth = origW
+                        lastScreenHeight = origH
+
+                        val maxOrig = maxOf(origW, origH)
+                        val step = (maxOrig / q.targetMaxDim).coerceAtLeast(1)
+                        val outW = (origW / step).coerceAtLeast(1)
+                        val outH = (origH / step).coerceAtLeast(1)
+                        val rowBytes = origW * 4
+
+                        if (reusableRowBuf.size < rowBytes) {
+                            reusableRowBuf = ByteArray(rowBytes)
+                        }
+                        val totalOutPixels = outW * outH
+                        if (reusableOutPixels.size < totalOutPixels) {
+                            reusableOutPixels = IntArray(totalOutPixels)
+                        }
+
+                        for (y in 0 until outH) {
+                            val srcY = y * step
+                            readFully(bis, reusableRowBuf, rowBytes)
+                            val rowOffset = y * outW
+                            var px = 0
+                            for (x in 0 until outW) {
+                                val r = reusableRowBuf[px].toInt() and 0xFF
+                                val g = reusableRowBuf[px + 1].toInt() and 0xFF
+                                val b = reusableRowBuf[px + 2].toInt() and 0xFF
+                                reusableOutPixels[rowOffset + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                                px += step * 4
+                            }
+                            val nextSrcY = if (y + 1 < outH) (y + 1) * step else origH
+                            val rowsToSkip = nextSrcY - srcY - 1
+                            if (rowsToSkip > 0) {
+                                skipFully(bis, rowsToSkip.toLong() * rowBytes.toLong())
+                            }
+                        }
+
+                        val bmp = reusableBitmap?.takeIf {
+                            !it.isRecycled && it.width == outW && it.height == outH
+                        } ?: run {
+                            reusableBitmap?.recycle()
+                            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also {
+                                reusableBitmap = it
+                            }
+                        }
+                        bmp.setPixels(reusableOutPixels, 0, outW, 0, 0, outW, outH)
+                        jpegOut.reset()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, q.jpegQuality, jpegOut)
+                        encodedOk = true
+                        consecutiveErrors = 0
+                    } else {
+                        val pngBytes = ByteArray(payloadSize)
+                        readFully(bis, pngBytes, payloadSize)
+                        consecutiveErrors = 0
+
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, bounds)
+                        origW = bounds.outWidth
+                        origH = bounds.outHeight
+                        if (origW <= 0 || origH <= 0) {
+                            continue
+                        }
+                        lastScreenWidth = origW
+                        lastScreenHeight = origH
+
+                        val maxOrig = maxOf(origW, origH)
+                        var sample = 1
+                        while (maxOrig / (sample * 2) >= q.targetMaxDim) {
+                            sample *= 2
+                        }
+
+                        val decodeOpts = BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                        }
+                        val decoded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, decodeOpts)
+                            ?: continue
+
+                        var scaled: Bitmap? = null
+                        val targetBitmap = try {
+                            val curMax = maxOf(decoded.width, decoded.height)
+                            if (curMax > q.targetMaxDim + 80) {
+                                val ratio = q.targetMaxDim.toFloat() / curMax.toFloat()
+                                val tw = (decoded.width * ratio).roundToInt().coerceAtLeast(120)
+                                val th = (decoded.height * ratio).roundToInt().coerceAtLeast(120)
+                                scaled = Bitmap.createScaledBitmap(decoded, tw, th, true)
+                                scaled
+                            } else {
+                                decoded
+                            }
+                        } catch (_: Throwable) {
                             decoded
                         }
-                    } catch (_: Throwable) {
-                        decoded
+
+                        jpegOut.reset()
+                        targetBitmap.compress(Bitmap.CompressFormat.JPEG, q.jpegQuality, jpegOut)
+                        if (scaled != null && scaled !== decoded) {
+                            scaled.recycle()
+                        }
+                        decoded.recycle()
+                        encodedOk = true
                     }
 
-                    jpegOut.reset()
-                    targetBitmap.compress(Bitmap.CompressFormat.JPEG, q.jpegQuality, jpegOut)
-                    if (scaled != null && scaled !== decoded) {
-                        scaled.recycle()
-                    }
-                    decoded.recycle()
+                    if (!encodedOk) continue
 
                     val jpegBytes = jpegOut.toByteArray()
                     val seq = seqCounter.incrementAndGet()
@@ -221,8 +337,10 @@ class ScreenMirrorManager(private val context: Context) {
                     onFrame(packet, origW, origH, seq)
 
                     val elapsed = System.currentTimeMillis() - frameStart
-                    val sleepMs = (q.frameIntervalMs - elapsed).coerceAtLeast(8L)
-                    Thread.sleep(sleepMs)
+                    val sleepMs = q.frameIntervalMs - elapsed
+                    if (sleepMs > 0L) {
+                        Thread.sleep(sleepMs)
+                    }
                 }
             } catch (_: InterruptedException) {
                 // Normal stop
@@ -233,6 +351,8 @@ class ScreenMirrorManager(private val context: Context) {
                 }
             } finally {
                 running.set(false)
+                releaseScreenWakeLock()
+                runCatching { reusableBitmap?.recycle() }
                 runCatching {
                     proc?.outputStream?.write("STOP\n".toByteArray(Charsets.UTF_8))
                     proc?.outputStream?.flush()
@@ -254,6 +374,7 @@ class ScreenMirrorManager(private val context: Context) {
 
     fun stop() {
         running.set(false)
+        releaseScreenWakeLock()
         captureThread?.interrupt()
         val proc = captureProcess
         captureProcess = null
@@ -289,11 +410,11 @@ class ScreenMirrorManager(private val context: Context) {
             "swipe" -> {
                 val x2 = normToPx(normEndX ?: normX, lastScreenWidth)
                 val y2 = normToPx(normEndY ?: normY, lastScreenHeight)
-                val dur = (durationMs ?: 260).coerceIn(80, 1200)
+                val dur = (durationMs ?: 220).coerceIn(60, 1200)
                 "input swipe $x1 $y1 $x2 $y2 $dur"
             }
             "long_press" -> {
-                val dur = (durationMs ?: 650).coerceIn(450, 1500)
+                val dur = (durationMs ?: 600).coerceIn(420, 1500)
                 "input swipe $x1 $y1 $x1 $y1 $dur"
             }
             else -> "input tap $x1 $y1"
@@ -325,7 +446,6 @@ class ScreenMirrorManager(private val context: Context) {
             .take(240)
         if (sanitized.isEmpty()) return
 
-        // Escape shell-sensitive characters strictly and use %s for Android `input text` spaces
         val escaped = StringBuilder(sanitized.length * 2)
         for (ch in sanitized) {
             when (ch) {
@@ -337,6 +457,56 @@ class ScreenMirrorManager(private val context: Context) {
             }
         }
         enqueueInputCommand("input text $escaped")
+    }
+
+    @SuppressLint("WakelockTimeout")
+    @Suppress("DEPRECATION")
+    private fun acquireScreenWakeLock() {
+        runCatching {
+            val pm = context.getSystemService(PowerManager::class.java) ?: return
+            if (screenWakeLock?.isHeld == true) return
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "SimpleCall:ScreenMirrorAwake"
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire()
+            screenWakeLock = wl
+        }
+    }
+
+    private fun releaseScreenWakeLock() {
+        runCatching {
+            if (screenWakeLock?.isHeld == true) {
+                screenWakeLock?.release()
+            }
+        }
+        screenWakeLock = null
+    }
+
+    private fun ensureScreenAwakeDuringMirror() {
+        if (!running.get()) return
+        runCatching {
+            val pm = context.getSystemService(PowerManager::class.java) ?: return
+            if (!pm.isInteractive) {
+                acquireScreenWakeLock()
+                enqueueInputCommand("input keyevent 224")
+            }
+        }
+    }
+
+    private fun prewarmInputShellAndWakeIfNeeded() {
+        val pm = runCatching { context.getSystemService(PowerManager::class.java) }.getOrNull()
+        val needsWake = pm != null && !pm.isInteractive
+        // Keep persistent input su shell ready before first touch and ensure Android soft keyboard shows on focus
+        enqueueInputCommand(
+            buildString {
+                append("settings put secure show_ime_with_hard_keyboard 1 >/dev/null 2>&1 || true")
+                if (needsWake) {
+                    append("; input keyevent 224")
+                }
+            }
+        )
     }
 
     private fun enqueueInputCommand(command: String) {
@@ -411,6 +581,13 @@ class ScreenMirrorManager(private val context: Context) {
         return packet
     }
 
+    private fun readLeInt(buf: ByteArray, offset: Int): Int {
+        return (buf[offset].toInt() and 0xFF) or
+            ((buf[offset + 1].toInt() and 0xFF) shl 8) or
+            ((buf[offset + 2].toInt() and 0xFF) shl 16) or
+            ((buf[offset + 3].toInt() and 0xFF) shl 24)
+    }
+
     private fun readAsciiLine(bis: InputStream): String? {
         val sb = StringBuilder(32)
         while (true) {
@@ -430,11 +607,11 @@ class ScreenMirrorManager(private val context: Context) {
         }
     }
 
-    private fun skipFully(bis: InputStream, length: Int) {
-        var remaining = length.toLong()
-        while (remaining > 0) {
+    private fun skipFully(bis: InputStream, length: Long) {
+        var remaining = length
+        while (remaining > 0L) {
             val skipped = bis.skip(remaining)
-            if (skipped <= 0) {
+            if (skipped <= 0L) {
                 if (bis.read() == -1) break
                 remaining--
             } else {

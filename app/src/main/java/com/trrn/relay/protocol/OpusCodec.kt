@@ -38,7 +38,7 @@ class OpusCodec(
                 setComplexity(5)
                 setSignalType(OpusSignal.OPUS_SIGNAL_VOICE)
                 setUseInbandFEC(true)
-                setPacketLossPercent(10)
+                setPacketLossPercent(5)
             }
         }.getOrNull().also { encoder = it }
     }
@@ -98,6 +98,29 @@ class OpusCodec(
         }
     }
 
+    /**
+     * Runs native Opus Packet Loss Concealment (PLC) for one missing 20 ms frame.
+     */
+    fun decodeLossConcealment(): ByteArray {
+        return synchronized(decLock) {
+            val dec = decoder ?: createDecoderLocked() ?: return@synchronized ByteArray(0)
+            try {
+                val decodedSamples = dec.decode(null, 0, 0, decPcm, 0, frameSamples, false)
+                if (decodedSamples <= 0) return@synchronized ByteArray(0)
+                val totalShorts = decodedSamples * channels
+                val out = ByteArray(totalShorts * 2)
+                for (i in 0 until totalShorts) {
+                    val s = decPcm[i].toInt()
+                    out[i * 2] = (s and 0xFF).toByte()
+                    out[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+                }
+                out
+            } catch (_: Throwable) {
+                ByteArray(0)
+            }
+        }
+    }
+
     fun reset() {
         synchronized(encLock) {
             try {
@@ -116,7 +139,7 @@ class OpusCodec(
     }
 
     companion object {
-        const val DEFAULT_BITRATE_BPS = 28_000
+        const val DEFAULT_BITRATE_BPS = 14_000
         private const val MAX_PACKET_BYTES = 1275
         private const val MAX_DECODE_SAMPLES = 960 // up to 60 ms at 16 kHz
     }

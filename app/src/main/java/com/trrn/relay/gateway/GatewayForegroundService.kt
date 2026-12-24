@@ -1060,7 +1060,7 @@ class GatewayForegroundService : Service() {
                     val decoded = udpCipher?.decryptFrame(packet.data, packet.length, enforceReplay = true) ?: continue
                     // Update target ONLY after AES-GCM authentication succeeds
                     lastTerminalUdpAddress = InetSocketAddress(packet.address, packet.port)
-                    audioBridge.writeRemoteUplinkPcm(decoded.second)
+                    audioBridge.writeRemoteUplinkPcm(decoded.first, decoded.second)
                 }
             }.onFailure { err ->
                 appendLog("Voice channel stopped: ${err.message}")
@@ -2429,7 +2429,7 @@ class GatewayForegroundService : Service() {
                 }
                 "SCREEN_MIRROR_START" -> {
                     if (!authenticatedClients.containsKey(conn)) return
-                    val q = env.screenQuality ?: "balanced"
+                    val q = env.screenQuality ?: "smooth"
                     mirrorSubscribers.add(conn)
                     screenMirrorManager.start(
                         qualityRaw = q,
@@ -2440,7 +2440,10 @@ class GatewayForegroundService : Service() {
                             }
                             mirrorSubscribers.forEach { sub ->
                                 if (sub.isOpen) {
-                                    runCatching { sub.send(packet) }
+                                    // Skip frame if socket already has queued data so live view never falls behind
+                                    if (!sub.hasBufferedData()) {
+                                        runCatching { sub.send(packet) }
+                                    }
                                 } else {
                                     mirrorSubscribers.remove(sub)
                                 }
