@@ -1541,7 +1541,6 @@ private struct SmsThread: Identifiable {
     let id: String
     let address: String
     let latest: SmsMessageEntry
-    let hasFailed: Bool
 }
 
 struct IosMessagesView: View {
@@ -1556,11 +1555,9 @@ struct IosMessagesView: View {
 
     private var allThreads: [SmsThread] {
         var latestByKey: [String: SmsMessageEntry] = [:]
-        var failedByKey: [String: Bool] = [:]
         for msg in client.smsMessages {
             let match = ActorClient.phoneMatchKey(msg.address)
             let key = match.isEmpty ? msg.address : match
-            if msg.status == "failed" { failedByKey[key] = true }
             if let existing = latestByKey[key] {
                 if msg.timestamp >= existing.timestamp {
                     latestByKey[key] = msg
@@ -1571,7 +1568,7 @@ struct IosMessagesView: View {
         }
         return latestByKey
             .sorted { $0.value.timestamp > $1.value.timestamp }
-            .map { SmsThread(id: $0.key, address: $0.value.address, latest: $0.value, hasFailed: failedByKey[$0.key] ?? false) }
+            .map { SmsThread(id: $0.key, address: $0.value.address, latest: $0.value) }
     }
 
     private func threadContainsOtp(_ thread: SmsThread) -> Bool {
@@ -1674,12 +1671,12 @@ struct IosMessagesView: View {
                             NavigationLink(value: thread.address) {
                                 HStack(alignment: .top, spacing: 10) {
                                     Circle()
-                                        .fill(thread.hasFailed ? Color.red.opacity(0.16) : Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
+                                        .fill(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
                                         .frame(width: 40, height: 40)
                                         .overlay(
-                                            Image(systemName: thread.hasFailed ? "exclamationmark" : (hasLatestOtp ? "key.fill" : (thread.latest.direction == "out" ? "arrow.up.right" : "arrow.down.left")))
+                                            Image(systemName: hasLatestOtp ? "key.fill" : (thread.latest.direction == "out" ? "arrow.up.right" : "arrow.down.left"))
                                                 .font(.caption.bold())
-                                                .foregroundColor(thread.hasFailed ? .red : Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
                                         )
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack {
@@ -1702,7 +1699,7 @@ struct IosMessagesView: View {
                                         }
                                         Text("\(thread.latest.direction == "out" ? "You: " : "")\(thread.latest.body)")
                                             .font(.subheadline)
-                                            .foregroundColor(thread.hasFailed ? .red : .secondary)
+                                            .foregroundColor(.secondary)
                                             .lineLimit(2)
                                     }
                                 }
@@ -1804,6 +1801,7 @@ struct IosMessagesView: View {
 }
 
 struct IosSmsThreadView: View {
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var client: ActorClient
     let address: String
     @State private var draft = ""
@@ -2192,7 +2190,20 @@ struct IosSmsThreadView: View {
         }
         .navigationTitle(isNewCompose ? "New Message" : (client.contactName(for: activeAddress) ?? activeAddress))
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .background(DisableInteractivePopGesture())
         .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button {
+                    dismiss()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.semibold))
+                        Text("Messages")
+                    }
+                }
+            }
             if !isNewCompose {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if isDialable {
@@ -2219,6 +2230,37 @@ struct IosSmsThreadView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct DisableInteractivePopGesture: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller {
+        Controller()
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.disableSwipeBack()
+    }
+
+    final class Controller: UIViewController {
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            disableSwipeBack()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            disableSwipeBack()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            navigationController?.interactivePopGestureRecognizer?.isEnabled = true
+        }
+
+        func disableSwipeBack() {
+            navigationController?.interactivePopGestureRecognizer?.isEnabled = false
         }
     }
 }

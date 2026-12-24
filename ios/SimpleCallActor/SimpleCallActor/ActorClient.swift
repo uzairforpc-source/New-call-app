@@ -161,6 +161,7 @@ final class ActorClient: ObservableObject {
     @Published var latestOtp: DetectedOtp? = nil
     @Published var activeReplyBubble: IncomingReplyBubble? = nil
     var activeThreadKey: String? = nil
+    private var smsMutationEpoch: UInt64 = 0
 
     @Published var callKitEnabled: Bool = true
     @Published var keepAliveWhileLocked: Bool = true
@@ -990,6 +991,7 @@ final class ActorClient: ObservableObject {
     }
 
     func deleteSms(_ entry: SmsMessageEntry) {
+        smsMutationEpoch &+= 1
         smsMessages.removeAll { $0.id == entry.id }
         persistSms()
         sendEnvelope(SignalingEnvelope(type: "SMS_DELETE", deviceId: deviceId, messageId: entry.id))
@@ -1690,13 +1692,28 @@ final class ActorClient: ObservableObject {
         syncAppBadge()
     }
 
-    func sendSms(to rawNumber: String, body: String, simSlot: Int? = nil, existingRequestId: String? = nil) {
+    func sendSms(
+        to rawNumber: String,
+        body: String,
+        simSlot: Int? = nil,
+        existingRequestId: String? = nil,
+        replacingEntryId: String? = nil,
+        replacingRequestId: String? = nil
+    ) {
         let cleaned = EmergencyGuard.sanitize(rawNumber)
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !trimmedBody.isEmpty else { return }
         let slot = simSlot ?? selectedSimSlot
         let reqId = existingRequestId ?? UUID().uuidString
         let connected = connectionState == .connected
+
+        smsMutationEpoch &+= 1
+        if let replaceId = replacingEntryId, !replaceId.isEmpty {
+            smsMessages.removeAll { msg in
+                msg.id == replaceId ||
+                (replacingRequestId != nil && !replacingRequestId!.isEmpty && msg.requestId == replacingRequestId)
+            }
+        }
 
         let optimistic = SmsMessageEntry(
             id: "out-\(reqId)",
@@ -1729,7 +1746,16 @@ final class ActorClient: ObservableObject {
     }
 
     func retrySms(_ entry: SmsMessageEntry) {
-        sendSms(to: entry.address, body: entry.body, simSlot: entry.simSlot, existingRequestId: entry.requestId ?? entry.id.replacingOccurrences(of: "out-", with: ""))
+        // Use a brand-new requestId so delayed Android failure broadcasts from an
+        // earlier attempt cannot flip the retried message back to failed/red.
+        sendSms(
+            to: entry.address,
+            body: entry.body,
+            simSlot: entry.simSlot,
+            existingRequestId: nil,
+            replacingEntryId: entry.id,
+            replacingRequestId: entry.requestId
+        )
     }
 
     nonisolated private static func smsFingerprintMatches(_ a: SmsMessageEntry, _ b: SmsMessageEntry) -> Bool {
@@ -1808,17 +1834,37 @@ final class ActorClient: ObservableObject {
 
     @discardableResult
     private func upsertSms(_ entry: SmsMessageEntry) -> Bool {
+        smsMutationEpoch &+= 1
         if let idx = smsMessages.firstIndex(where: { $0.id == entry.id }) {
-            smsMessages[idx] = entry
+            let existing = smsMessages[idx]
+            var resolved = entry
+            if existing.status == "delivered" && resolved.status == "sent" {
+                resolved.status = "delivered"
+                resolved.error = nil
+            } else if resolved.status == "sent" || resolved.status == "delivered" || resolved.status == "sending" {
+                resolved.error = nil
+            }
+            smsMessages[idx] = resolved
             smsMessages.sort { $0.timestamp < $1.timestamp }
             persistSms()
             return false
         }
         if let dupIdx = smsMessages.firstIndex(where: { Self.smsFingerprintMatches($0, entry) }) {
             let existing = smsMessages[dupIdx]
-            // Prefer canonical Android DB rows ("sms-...") over temporary "in-"/"out-" rows
+            // Prefer canonical Android DB rows ("sms-...") over temporary "in-"/"out-" rows,
+            // and never keep a stale failed status when a retried update succeeded.
             if Self.isCanonicalSmsId(entry.id) || !Self.isCanonicalSmsId(existing.id) {
-                smsMessages[dupIdx] = entry
+                var resolved = entry
+                if existing.status == "delivered" && resolved.status == "sent" {
+                    resolved.status = "delivered"
+                    resolved.error = nil
+                } else if resolved.status == "sent" || resolved.status == "delivered" || resolved.status == "sending" {
+                    resolved.error = nil
+                }
+                smsMessages[dupIdx] = resolved
+            } else if existing.status == "failed" && entry.status != "failed" {
+                smsMessages[dupIdx].status = entry.status
+                smsMessages[dupIdx].error = (entry.status == "sent" || entry.status == "delivered" || entry.status == "sending") ? nil : entry.error
             }
             smsMessages.sort { $0.timestamp < $1.timestamp }
             persistSms()
@@ -1830,8 +1876,9 @@ final class ActorClient: ObservableObject {
         return true
     }
 
-    private func mergeSmsHistory(_ incoming: [SmsMessageEntry]) {
+    private func mergeSmsHistory(_ incoming: [SmsMessageEntry], retryCount: Int = 0) {
         // O(N) hash-bucketed merge keeps UI completely fluent even with 1500+ messages
+        let mergeStartEpoch = smsMutationEpoch
         let current = smsMessages
         let wasEverSynced = hasEverSyncedSms
         let seenSetSnapshot = seenSmsKeys
@@ -1929,20 +1976,30 @@ final class ActorClient: ObservableObject {
             merged.sort { $0.timestamp < $1.timestamp }
             missedIncoming.sort { $0.timestamp < $1.timestamp }
             let trimmed = Array(merged.suffix(1500))
-            if let encoded = try? JSONEncoder().encode(trimmed) {
-                UserDefaults.standard.set(encoded, forKey: Keys.sms)
-            }
-            UserDefaults.standard.set(true, forKey: Keys.hasEverSyncedSms)
-            UserDefaults.standard.set(updatedSeenOrder, forKey: Keys.seenSmsKeys)
+            let encoded = try? JSONEncoder().encode(trimmed)
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                let oldIds = Set(current.map(\.id))
-                let arrivedDuringMerge = self.smsMessages.filter { !oldIds.contains($0.id) }
+                if self.smsMutationEpoch != mergeStartEpoch && retryCount < 3 {
+                    self.mergeSmsHistory(incoming, retryCount: retryCount + 1)
+                    return
+                }
+                if let encoded {
+                    UserDefaults.standard.set(encoded, forKey: Keys.sms)
+                }
+                UserDefaults.standard.set(true, forKey: Keys.hasEverSyncedSms)
+                UserDefaults.standard.set(updatedSeenOrder, forKey: Keys.seenSmsKeys)
+
+                let oldById = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                let liveIds = Set(self.smsMessages.map(\.id))
+                let arrivedDuringMerge = self.smsMessages.filter { live in
+                    guard let prev = oldById[live.id] else { return true }
+                    return prev.status != live.status || prev.timestamp != live.timestamp || prev.error != live.error
+                }
                 self.seenSmsKeys = updatedSeenSet
                 self.seenSmsKeyOrder = updatedSeenOrder
                 self.hasEverSyncedSms = true
-                self.smsMessages = trimmed
+                self.smsMessages = trimmed.filter { oldById[$0.id] == nil || liveIds.contains($0.id) }
                 if let maxTs = trimmed.map(\.timestamp).max() {
                     self.updateSmsSyncCursor(maxTs)
                 }
@@ -2844,11 +2901,22 @@ final class ActorClient: ObservableObject {
 
         case "SMS_SENT":
             if let msg = env.smsMessage {
+                smsMutationEpoch &+= 1
                 let reqKey = env.requestId ?? msg.requestId ?? ""
+                let prevStatus = smsMessages.first(where: {
+                    (!reqKey.isEmpty && ($0.id == "out-\(reqKey)" || $0.requestId == reqKey)) || $0.id == msg.id
+                })?.status
                 if !reqKey.isEmpty {
-                    smsMessages.removeAll { $0.id == "out-\(reqKey)" }
+                    smsMessages.removeAll { $0.id == "out-\(reqKey)" || $0.requestId == reqKey }
                 }
-                upsertSms(msg)
+                var resolved = msg
+                if prevStatus == "delivered" && resolved.status == "sent" {
+                    resolved.status = "delivered"
+                    resolved.error = nil
+                } else if resolved.status == "sent" || resolved.status == "delivered" {
+                    resolved.error = nil
+                }
+                upsertSms(resolved)
             }
             if env.success == false {
                 let target = env.smsMessage?.address ?? "recipient"
@@ -2859,8 +2927,13 @@ final class ActorClient: ObservableObject {
         case "SMS_STATUS":
             if let reqId = env.requestId, let dStatus = env.deliveryStatus {
                 if let idx = smsMessages.firstIndex(where: { $0.requestId == reqId || $0.id == "out-\(reqId)" }) {
+                    smsMutationEpoch &+= 1
                     smsMessages[idx].status = dStatus
-                    if let err = env.message { smsMessages[idx].error = err }
+                    if dStatus == "sent" || dStatus == "delivered" {
+                        smsMessages[idx].error = nil
+                    } else if let err = env.message {
+                        smsMessages[idx].error = err
+                    }
                     persistSms()
                 }
             }
@@ -3108,6 +3181,7 @@ final class ActorClient: ObservableObject {
             updatedSending = true
         }
         if updatedSending {
+            smsMutationEpoch &+= 1
             persistSms()
         }
         guard isBound, !isManualUnpair, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty else {
