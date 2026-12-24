@@ -213,6 +213,7 @@ enum SmsTonePreset: String, CaseIterable, Identifiable {
 }
 
 enum IncomingVibratePattern: String, CaseIterable, Identifiable {
+    case longCall = "long_call"
     case classic = "classic"
     case heartbeat = "heartbeat"
     case rapid = "rapid"
@@ -222,6 +223,7 @@ enum IncomingVibratePattern: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .longCall: return "Long Continuous (Default Call)"
         case .classic: return "Classic"
         case .heartbeat: return "Heartbeat"
         case .rapid: return "Rapid"
@@ -231,6 +233,7 @@ enum IncomingVibratePattern: String, CaseIterable, Identifiable {
 
     var intervalSec: TimeInterval {
         switch self {
+        case .longCall: return 1.55
         case .classic: return 2.0
         case .heartbeat: return 1.8
         case .rapid: return 1.2
@@ -547,6 +550,19 @@ enum EmergencyGuard {
 
     static func sanitize(_ raw: String) -> String {
         raw.filter { "0123456789+*#".contains($0) }
+    }
+
+    /// Preserves alphanumeric/system SMS sender IDs (e.g. "JazzCash", "HBL", "SYSTEM")
+    /// while stripping control/newline characters, or sanitizes numeric phone recipients.
+    static func sanitizeSmsRecipient(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.contains(where: { $0.isLetter }) {
+            return String(trimmed.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let cleaned = sanitize(trimmed)
+        return cleaned.isEmpty ? trimmed : cleaned
     }
 
     static func isUssdCode(_ raw: String) -> Bool {

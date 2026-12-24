@@ -1,0 +1,134 @@
+import Foundation
+import AppIntents
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
+#if canImport(ActivityKit)
+import ActivityKit
+#endif
+
+@available(iOS 16.0, *)
+enum AndroidToggleKindAppEnum: String, AppEnum {
+    case mobileData = "mobile_data"
+    case hotspot = "hotspot"
+    case wifi = "wifi"
+    case bluetooth = "bluetooth"
+    case flashlight = "flashlight"
+    case ringer = "ringer_mode"
+    case airplane = "airplane_mode"
+    case screenWakeLock = "screen_wake_lock"
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Android Toggle"
+
+    static var caseDisplayRepresentations: [AndroidToggleKindAppEnum: DisplayRepresentation] = [
+        .mobileData: DisplayRepresentation(title: "Mobile Data", image: .init(systemName: "antenna.radiowaves.left.and.right")),
+        .hotspot: DisplayRepresentation(title: "Hotspot", image: .init(systemName: "personalhotspot")),
+        .wifi: DisplayRepresentation(title: "Wi-Fi", image: .init(systemName: "wifi")),
+        .bluetooth: DisplayRepresentation(title: "Bluetooth", image: .init(systemName: "dot.radiowaves.left.and.right")),
+        .flashlight: DisplayRepresentation(title: "Flashlight", image: .init(systemName: "flashlight.on.fill")),
+        .ringer: DisplayRepresentation(title: "Ringer Mode", image: .init(systemName: "bell.fill")),
+        .airplane: DisplayRepresentation(title: "Airplane Mode", image: .init(systemName: "airplane")),
+        .screenWakeLock: DisplayRepresentation(title: "Wake / Lock Screen", image: .init(systemName: "sun.max.fill"))
+    ]
+
+    var controlKind: WidgetControlKind {
+        WidgetControlKind(rawValue: rawValue) ?? .mobileData
+    }
+}
+
+@available(iOS 17.0, *)
+struct SelectAndroidToggleIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "Choose Android Control"
+    static var description = IntentDescription("Pick which Android toggle appears in this widget.")
+
+    @Parameter(title: "Control", default: .mobileData)
+    var control: AndroidToggleKindAppEnum
+
+    init() {
+        self.control = .mobileData
+    }
+
+    init(control: AndroidToggleKindAppEnum) {
+        self.control = control
+    }
+}
+
+@available(iOS 16.0, *)
+private func dispatchWidgetControlAction(action: String, value: String?) {
+    if !SharedControlCommandBridge.shared.executeImmediatelyIfPossible(action: action, value: value) {
+        SharedWidgetStore.enqueueControlCommand(action: action, value: value)
+    } else {
+        var snap = SharedWidgetStore.loadControlState()
+        snap.applyOptimistic(action: action, value: value)
+        SharedWidgetStore.saveControlState(snap, reloadWidgets: true)
+    }
+    #if canImport(ActivityKit)
+    if #available(iOS 16.2, *) {
+        let snap = SharedWidgetStore.loadControlState()
+        let nextState = AndroidDataAttributes.ContentState(
+            isConnected: snap.isConnected,
+            mobileDataEnabled: snap.mobileDataEnabled,
+            dataSimSlot: snap.dataSimSlot,
+            batteryPercent: snap.batteryPercent,
+            batteryCharging: snap.batteryCharging,
+            wifiEnabled: snap.wifiEnabled,
+            hotspotEnabled: snap.hotspotEnabled,
+            updatedAtMs: snap.updatedAtMs
+        )
+        Task {
+            for activity in Activity<AndroidDataAttributes>.activities {
+                await activity.update(using: nextState)
+            }
+        }
+    }
+    #endif
+}
+
+@available(iOS 16.0, *)
+struct ToggleAndroidControlIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Toggle Android Control"
+    static var description = IntentDescription("Quickly toggles Mobile Data, Hotspot, Wi-Fi, Bluetooth, Flashlight, Ringer, Airplane Mode, or Screen on your paired Android phone.")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Control")
+    var controlRaw: String
+
+    init() {
+        self.controlRaw = WidgetControlKind.mobileData.rawValue
+    }
+
+    init(kind: WidgetControlKind) {
+        self.controlRaw = kind.rawValue
+    }
+
+    func perform() async throws -> some IntentResult {
+        let kind = WidgetControlKind(rawValue: controlRaw) ?? .mobileData
+        let current = SharedWidgetStore.loadControlState()
+        let cmd = current.nextToggleCommand(for: kind)
+        dispatchWidgetControlAction(action: cmd.action, value: cmd.value)
+        return .result()
+    }
+}
+
+@available(iOS 16.0, *)
+struct SetAndroidDataIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "Android Mobile Data"
+    static var description = IntentDescription("Turns Mobile Data ON or OFF on your paired Android phone.")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Mobile Data")
+    var value: Bool
+
+    init() {
+        self.value = true
+    }
+
+    init(value: Bool) {
+        self.value = value
+    }
+
+    func perform() async throws -> some IntentResult {
+        dispatchWidgetControlAction(action: "mobile_data", value: value ? "true" : "false")
+        return .result()
+    }
+}

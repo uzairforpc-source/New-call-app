@@ -43,7 +43,12 @@ final class CallKitManager: NSObject, CXProviderDelegate {
 
     /// Updates CallKit's ringtone live using a sound filename located in Library/Sounds (or nil for iPhone default).
     func updateRingtoneSound(_ soundFileName: String?) {
-        let config = provider.configuration
+        let config = CXProviderConfiguration()
+        config.supportsVideo = false
+        config.maximumCallsPerCallGroup = 2
+        config.maximumCallGroups = 2
+        config.supportedHandleTypes = [.phoneNumber, .generic]
+        config.includesCallsInRecents = true
         config.ringtoneSound = soundFileName
         provider.configuration = config
     }

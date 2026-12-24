@@ -8,7 +8,8 @@ struct IosControlView: View {
     @State private var confirmWifiOff = false
     @State private var confirmAirplaneOn = false
     @State private var syncNote: String? = nil
-    @State private var showMirrorPrecautions = false
+    @State private var showMirrorSetup = false
+    @State private var selectedMirrorQuality = "smooth"
     @State private var showScreenMirror = false
     @State private var showApkImporter = false
 
@@ -76,7 +77,7 @@ struct IosControlView: View {
                         Label("Mobile Data", systemImage: "antenna.radiowaves.left.and.right")
                     }
                     .tint(accentGreen)
-                    .disabled(!isConnected || client.deviceControlBusy)
+                    .disabled(!isConnected)
 
                     // Default Data SIM Picker (SIM 1 / SIM 2)
                     VStack(alignment: .leading, spacing: 8) {
@@ -97,7 +98,7 @@ struct IosControlView: View {
                             }
                         }
                         .pickerStyle(.segmented)
-                        .disabled(!isConnected || client.deviceControlBusy)
+                        .disabled(!isConnected)
                     }
                     .padding(.vertical, 2)
 
@@ -111,7 +112,7 @@ struct IosControlView: View {
                         Label("Hotspot", systemImage: "personalhotspot")
                     }
                     .tint(accentGreen)
-                    .disabled(!isConnected || client.deviceControlBusy)
+                    .disabled(!isConnected)
 
                     Toggle(isOn: Binding(
                         get: { dev.wifiEnabled },
@@ -127,7 +128,7 @@ struct IosControlView: View {
                         Label("Wi-Fi", systemImage: "wifi")
                     }
                     .tint(accentGreen)
-                    .disabled(!isConnected || client.deviceControlBusy)
+                    .disabled(!isConnected)
 
                     Toggle(isOn: Binding(
                         get: { dev.bluetoothEnabled },
@@ -139,7 +140,7 @@ struct IosControlView: View {
                         Label("Bluetooth", systemImage: "dot.radiowaves.left.and.right")
                     }
                     .tint(accentGreen)
-                    .disabled(!isConnected || client.deviceControlBusy)
+                    .disabled(!isConnected)
 
                     Toggle(isOn: Binding(
                         get: { dev.airplaneModeEnabled },
@@ -155,7 +156,29 @@ struct IosControlView: View {
                         Label("Airplane Mode", systemImage: "airplane")
                     }
                     .tint(.orange)
-                    .disabled(!isConnected || client.deviceControlBusy)
+                    .disabled(!isConnected)
+                }
+
+                // Notification Panel & Home Screen Widgets
+                Section(
+                    header: Text("Notification Panel & Home Screen Widgets"),
+                    footer: Text("Pin Mobile Data ON/OFF right inside your iPhone Lock Screen / Notification Center via Live Activity, add the Android Mobile Data toggle to iOS 18 Control Center (+ → Android Mobile Data), or add the All-in-One & Single Control widgets to your Home Screen.")
+                ) {
+                    Toggle(isOn: Binding(
+                        get: { client.dataLiveActivityEnabled },
+                        set: { enabled in
+                            CallHaptics.controlTap()
+                            client.setDataLiveActivity(enabled: enabled)
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Notification Panel Data Toggle", systemImage: "platter.filled.top.and.arrow.up.iphone")
+                            Text("Shows live Mobile Data ON/OFF, Wi-Fi & battery in Notification Center")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(accentGreen)
                 }
 
                 // Hardware & Sound Controls
@@ -390,7 +413,8 @@ struct IosControlView: View {
 
                     Button {
                         CallHaptics.controlTap()
-                        showMirrorPrecautions = true
+                        selectedMirrorQuality = client.mirrorQuality
+                        showMirrorSetup = true
                     } label: {
                         HStack {
                             Spacer()
@@ -402,15 +426,6 @@ struct IosControlView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(accentGreen)
                     .disabled(!isConnected)
-                }
-                .alert("Screen Mirror Precautions", isPresented: $showMirrorPrecautions) {
-                    Button("Cancel", role: .cancel) {}
-                    Button("I Understand — Start Mirror") {
-                        client.startScreenMirror(quality: "smooth")
-                        showScreenMirror = true
-                    }
-                } message: {
-                    Text("1. Everything on your Android screen (chats, OTPs, banking apps, and Android keyboard) appears live on this iPhone.\n2. Every touch, swipe, and edge gesture controls Android directly—only the × button is shown to exit.\n3. Both Android and iPhone stay awake while mirroring; tap × when finished.")
                 }
             }
             .navigationTitle("Control")
@@ -435,6 +450,17 @@ struct IosControlView: View {
                 }
             } message: {
                 Text("This turns off cellular, Wi-Fi, and Hotspot on your Android phone and will disconnect this app.")
+            }
+            .sheet(isPresented: $showMirrorSetup) {
+                ScreenMirrorSetupSheet(
+                    selectedQuality: $selectedMirrorQuality,
+                    accentGreen: accentGreen,
+                    onStart: {
+                        showMirrorSetup = false
+                        client.startScreenMirror(quality: selectedMirrorQuality)
+                        showScreenMirror = true
+                    }
+                )
             }
             .fullScreenCover(isPresented: $showScreenMirror) {
                 IosScreenMirrorSheet(client: client, isPresented: $showScreenMirror)
@@ -632,3 +658,121 @@ struct IosScreenMirrorSheet: View {
         }
     }
 }
+
+private struct MirrorQualityOption: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let expectedFps: String
+}
+
+private struct ScreenMirrorSetupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var selectedQuality: String
+    let accentGreen: Color
+    let onStart: () -> Void
+
+    private let options: [MirrorQualityOption] = [
+        MirrorQualityOption(
+            id: "smooth",
+            title: "High Speed (Smooth)",
+            subtitle: "Best fluidity & fast touch response",
+            expectedFps: "~20–30 FPS"
+        ),
+        MirrorQualityOption(
+            id: "balanced",
+            title: "Balanced",
+            subtitle: "Good clarity with lower battery load",
+            expectedFps: "~12–18 FPS"
+        ),
+        MirrorQualityOption(
+            id: "saver",
+            title: "Data Saver",
+            subtitle: "Ultra-lightweight for weak Wi-Fi",
+            expectedFps: "~6–10 FPS"
+        )
+    ]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(header: Text("Choose Stream Quality & Expected FPS")) {
+                    ForEach(options) { opt in
+                        let isSelected = selectedQuality == opt.id
+                        Button {
+                            CallHaptics.controlTap()
+                            selectedQuality = opt.id
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundColor(isSelected ? accentGreen : .secondary)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(opt.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                    Text(opt.subtitle)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+
+                                Spacer()
+
+                                Text(opt.expectedFps)
+                                    .font(.caption.monospacedDigit().weight(.bold))
+                                    .foregroundColor(isSelected ? accentGreen : .secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        (isSelected ? accentGreen : Color.secondary).opacity(0.14)
+                                    )
+                                    .clipShape(Capsule())
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Section(header: Text("Precautions")) {
+                    Label("Chats, OTPs, and Android's keyboard appear live on this iPhone.", systemImage: "exclamationmark.shield.fill")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Label("Control Android completely by touch; tap × anytime to stop.", systemImage: "hand.tap.fill")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Label("Both screens stay awake until you exit mirroring.", systemImage: "sun.max.fill")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Section {
+                    Button {
+                        CallHaptics.controlTap()
+                        onStart()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("I Understand — Start Mirror", systemImage: "play.fill")
+                                .font(.headline)
+                            Spacer()
+                        }
+                    }
+                    .listRowBackground(accentGreen)
+                    .foregroundColor(.white)
+                }
+            }
+            .navigationTitle("Screen Mirror")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+

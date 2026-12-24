@@ -181,11 +181,11 @@ final class NotoEmojiStore: ObservableObject {
         sheetLock.lock()
         let map = entriesByChar
         sheetLock.unlock()
-        return recentEmojis.compactMap { ch in
+        return recentEmojis.map { ch in
             if let info = map[ch] {
                 return (ch, info.x, info.y, info.base)
             }
-            return nil
+            return (ch, 0, 0, nil)
         }
     }
 
@@ -222,25 +222,18 @@ final class NotoEmojiStore: ObservableObject {
 }
 
 private struct NotoEmojiGlyphView: View {
-    @ObservedObject private var store = NotoEmojiStore.shared
     let emoji: String
     let sheetX: Int
     let sheetY: Int
     var size: CGFloat = 30
 
     var body: some View {
-        Group {
-            if store.isReady, let uiImg = store.image(sheetX: sheetX, sheetY: sheetY) {
-                Image(uiImage: uiImg)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-            } else {
-                Text(emoji)
-                    .font(.system(size: size * 0.85))
-            }
-        }
-        .frame(width: size, height: size)
+        // Render directly via Apple CoreText color-emoji atlas at native Retina DPI
+        // so emojis appear razor-sharp like WhatsApp without 32px bitmap upscaling blur.
+        Text(emoji)
+            .font(.system(size: size * 0.94))
+            .minimumScaleFactor(0.7)
+            .frame(width: size, height: size)
     }
 }
 
@@ -337,13 +330,15 @@ struct WhatsAppAndroidEmojiTray: View {
 
     @ViewBuilder
     private var categoryModeView: some View {
-        // 1. WhatsApp Android top category icon bar with active green underline
+        // 1. WhatsApp category icon bar with active green underline (tap or swipe tabs below)
         HStack(spacing: 0) {
             ForEach(WhatsAppEmojiCategory.allCases) { cat in
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     skinToneAnchor = nil
-                    selectedCategory = cat
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        selectedCategory = cat
+                    }
                 } label: {
                     VStack(spacing: 6) {
                         Image(systemName: cat.systemImage)
@@ -363,67 +358,77 @@ struct WhatsAppAndroidEmojiTray: View {
         }
         .background(Color(.systemBackground).opacity(0.65))
 
-        // 2. Main emoji grid + optional floating skin-tone selector strip
+        // 2. Swipeable emoji grids across categories + floating skin-tone selector strip
         ZStack(alignment: .bottom) {
             if !store.isReady {
                 VStack(spacing: 8) {
                     ProgressView()
-                    Text("Loading WhatsApp Emojis...")
+                    Text("Loading Emojis...")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(selectedCategory.title)
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 8)
-
-                        if selectedCategory == .recent {
-                            let recents = store.recentTileList()
-                            if recents.isEmpty {
-                                Text("Tap any emoji to build your Recent list.")
-                                    .font(.caption)
+                TabView(selection: $selectedCategory) {
+                    ForEach(WhatsAppEmojiCategory.allCases) { cat in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(cat.title)
+                                    .font(.caption.weight(.semibold))
                                     .foregroundColor(.secondary)
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 24)
-                            } else {
-                                LazyVGrid(columns: columns, spacing: 8) {
-                                    ForEach(recents, id: \.emoji) { item in
-                                        emojiTileButton(
-                                            emoji: item.emoji,
-                                            sheetX: item.x,
-                                            sheetY: item.y,
-                                            skinEntry: item.base
-                                        )
+                                    .padding(.top, 8)
+
+                                if cat == .recent {
+                                    let recents = store.recentTileList()
+                                    if recents.isEmpty {
+                                        Text("Tap any emoji to build your Recent list.")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 24)
+                                    } else {
+                                        LazyVGrid(columns: columns, spacing: 8) {
+                                            ForEach(recents, id: \.emoji) { item in
+                                                emojiTileButton(
+                                                    emoji: item.emoji,
+                                                    sheetX: item.x,
+                                                    sheetY: item.y,
+                                                    skinEntry: item.base
+                                                )
+                                            }
+                                        }
+                                        .padding(.horizontal, 8)
                                     }
+                                } else {
+                                    let items = store.byCategory[cat.rawValue] ?? []
+                                    LazyVGrid(columns: columns, spacing: 8) {
+                                        ForEach(items) { item in
+                                            emojiTileButton(
+                                                emoji: item.e,
+                                                sheetX: item.x,
+                                                sheetY: item.y,
+                                                skinEntry: item.s != nil ? item : nil
+                                            )
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
                                 }
-                                .padding(.horizontal, 8)
                             }
-                        } else {
-                            let items = store.byCategory[selectedCategory.rawValue] ?? []
-                            LazyVGrid(columns: columns, spacing: 8) {
-                                ForEach(items) { item in
-                                    emojiTileButton(
-                                        emoji: item.e,
-                                        sheetX: item.x,
-                                        sheetY: item.y,
-                                        skinEntry: item.s != nil ? item : nil
-                                    )
-                                }
-                            }
-                            .padding(.horizontal, 8)
+                            .padding(.bottom, 12)
                         }
+                        .scrollDismissesKeyboard(.never)
+                        .onTapGesture {
+                            if skinToneAnchor != nil { skinToneAnchor = nil }
+                        }
+                        .tag(cat)
                     }
-                    .id(selectedCategory)
-                    .padding(.bottom, 12)
                 }
-                .scrollDismissesKeyboard(.never)
-                .onTapGesture {
-                    if skinToneAnchor != nil { skinToneAnchor = nil }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .onChange(of: selectedCategory) { _ in
+                    if skinToneAnchor != nil {
+                        skinToneAnchor = nil
+                    }
                 }
             }
 

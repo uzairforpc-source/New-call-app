@@ -116,12 +116,13 @@ object DeviceControlHelper {
         val btMgr = appCtx.getSystemService(BluetoothManager::class.java)
         val btOn = runCatching { btMgr?.adapter?.isEnabled == true }.getOrDefault(false)
 
-        // Ringer mode
+        // Ringer mode (account for DND / zen_mode when Android sets Silent)
         val am = appCtx.getSystemService(AudioManager::class.java)
+        val zenMode = runCatching { Settings.Global.getInt(appCtx.contentResolver, "zen_mode", 0) }.getOrDefault(0)
         val ringer = when (am?.ringerMode) {
             AudioManager.RINGER_MODE_SILENT -> "silent"
             AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
-            else -> "normal"
+            else -> if (zenMode > 0) "silent" else "normal"
         }
 
         // Screen interactive state
@@ -221,26 +222,50 @@ object DeviceControlHelper {
             }
             "ringer_mode" -> {
                 val am = appCtx.getSystemService(AudioManager::class.java)
-                val targetMode = when (value?.lowercase()) {
+                val targetName = when (value?.lowercase()) {
+                    "silent" -> "silent"
+                    "vibrate" -> "vibrate"
+                    else -> "normal"
+                }
+                val targetMode = when (targetName) {
                     "silent" -> AudioManager.RINGER_MODE_SILENT
                     "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
                     else -> AudioManager.RINGER_MODE_NORMAL
                 }
-                val directOk = runCatching {
+                val rootMode = when (targetMode) {
+                    AudioManager.RINGER_MODE_SILENT -> "0"
+                    AudioManager.RINGER_MODE_VIBRATE -> "1"
+                    else -> "2"
+                }
+
+                // Clear or set DND cleanly via root because Android blocks/keeps DND on silent <-> ring transitions
+                val rootCmd = when (targetMode) {
+                    AudioManager.RINGER_MODE_SILENT ->
+                        "cmd audio set-ringer-mode 0 2>/dev/null || settings put global mode_ringer 0; " +
+                            "cmd notification set_dnd alarms 2>/dev/null || settings put global zen_mode 3"
+                    AudioManager.RINGER_MODE_VIBRATE ->
+                        "cmd notification set_dnd off 2>/dev/null || true; settings put global zen_mode 0; " +
+                            "cmd audio set-ringer-mode 1 2>/dev/null || true; settings put global mode_ringer 1"
+                    else ->
+                        "cmd notification set_dnd off 2>/dev/null || true; settings put global zen_mode 0; " +
+                            "cmd audio set-ringer-mode 2 2>/dev/null || true; settings put global mode_ringer 2"
+                }
+                val rootOk = runRoot(rootCmd)
+                runCatching {
                     am?.ringerMode = targetMode
-                    am?.ringerMode == targetMode
-                }.getOrDefault(false)
-                if (directOk) {
-                    true to "Ringer set to ${value?.lowercase() ?: "normal"}."
-                } else {
-                    val rootMode = when (targetMode) {
-                        AudioManager.RINGER_MODE_SILENT -> "0"
-                        AudioManager.RINGER_MODE_VIBRATE -> "1"
-                        else -> "2"
+                    if (targetMode == AudioManager.RINGER_MODE_NORMAL && am != null) {
+                        val curVol = am.getStreamVolume(AudioManager.STREAM_RING)
+                        if (curVol <= 0) {
+                            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_RING)
+                            am.setStreamVolume(AudioManager.STREAM_RING, ((maxVol * 3) / 5).coerceAtLeast(1), 0)
+                        }
                     }
-                    val rootOk = runRoot("cmd audio set-ringer-mode $rootMode")
-                    if (rootOk) true to "Ringer set to ${value?.lowercase() ?: "normal"}."
-                    else false to "Could not change ringer mode."
+                }
+                val directMatch = runCatching { am?.ringerMode == targetMode }.getOrDefault(false)
+                if (rootOk || directMatch) {
+                    true to "Ringer set to $targetName."
+                } else {
+                    false to "Root or Do Not Disturb permission needed to change ringer mode ($rootMode)."
                 }
             }
             "find_phone" -> {
@@ -386,7 +411,16 @@ object DeviceControlHelper {
         }
     }
 
+    private val rootShellLock = Any()
+    @Volatile private var persistentSuProcess: Process? = null
+    @Volatile private var persistentSuWriter: java.io.BufferedWriter? = null
+    @Volatile private var persistentSuReader: BufferedReader? = null
+
     private fun runRoot(command: String): Boolean {
+        synchronized(rootShellLock) {
+            val fast = runPersistentRoot(command)
+            if (fast != null) return fast == 0
+        }
         return runCatching {
             val proc = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
@@ -394,6 +428,42 @@ object DeviceControlHelper {
             val code = proc.waitFor()
             code == 0
         }.getOrDefault(false)
+    }
+
+    private fun runPersistentRoot(command: String): Int? {
+        return runCatching {
+            if (persistentSuProcess == null || persistentSuProcess?.isAlive != true ||
+                persistentSuWriter == null || persistentSuReader == null
+            ) {
+                runCatching { persistentSuProcess?.destroyForcibly() }
+                val proc = ProcessBuilder("su")
+                    .redirectErrorStream(true)
+                    .start()
+                persistentSuProcess = proc
+                persistentSuWriter = java.io.BufferedWriter(java.io.OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+                persistentSuReader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
+            }
+            val token = "__TRRN_RC_${System.nanoTime()}__"
+            val writer = persistentSuWriter ?: return@runCatching null
+            val reader = persistentSuReader ?: return@runCatching null
+            writer.write("$command\nprintf \"$token:%s\\n\" \"\$?\"\n")
+            writer.flush()
+            while (true) {
+                val line = reader.readLine() ?: throw java.io.EOFException("su closed")
+                val idx = line.indexOf("$token:")
+                if (idx >= 0) {
+                    return@runCatching line.substring(idx + token.length + 1).trim().toIntOrNull() ?: 0
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            null
+        }.getOrElse {
+            runCatching { persistentSuProcess?.destroyForcibly() }
+            persistentSuProcess = null
+            persistentSuWriter = null
+            persistentSuReader = null
+            null
+        }
     }
 
     private fun runRootOutput(command: String): String {

@@ -991,18 +991,7 @@ struct IosKeypadView: View {
                 .buttonStyle(.plain)
                 .disabled(client.connectionState != .connected || !client.isSocketAlive || client.callState != .idle)
 
-                Button {
-                    if !dialNumber.isEmpty {
-                        dialNumber.removeLast()
-                    }
-                } label: {
-                    Image(systemName: "delete.left.fill")
-                        .font(.system(size: 24))
-                        .foregroundColor(Color(.systemGray))
-                        .frame(width: 78, height: 78)
-                }
-                .buttonStyle(.plain)
-                .opacity(dialNumber.isEmpty ? 0.25 : 1.0)
+                DialpadBackspaceButton(dialNumber: $dialNumber)
             }
             .padding(.top, 2)
             .padding(.bottom, 14)
@@ -1016,6 +1005,81 @@ struct IosKeypadView: View {
             return "\(sim.label) · \(sim.carrier)"
         }
         return "SIM \(client.selectedSimSlot + 1)"
+    }
+}
+
+private struct DialpadBackspaceButton: View {
+    @Binding var dialNumber: String
+
+    @State private var isPressed: Bool = false
+    @State private var eraseTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        Image(systemName: "delete.left.fill")
+            .font(.system(size: 24))
+            .foregroundColor(Color(.systemGray))
+            .frame(width: 78, height: 78)
+            .contentShape(Circle())
+            .scaleEffect(isPressed ? 0.88 : 1.0)
+            .opacity(dialNumber.isEmpty ? 0.25 : (isPressed ? 0.72 : 1.0))
+            .animation(.easeOut(duration: 0.1), value: isPressed)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard !isPressed else { return }
+                        isPressed = true
+                        eraseOneCharacter(haptic: true)
+                        startAcceleratingErase()
+                    }
+                    .onEnded { _ in
+                        stopErasing()
+                    }
+            )
+            .onDisappear {
+                stopErasing()
+            }
+            .accessibilityLabel("Backspace (hold to erase faster)")
+    }
+
+    private func eraseOneCharacter(haptic: Bool) {
+        guard !dialNumber.isEmpty else { return }
+        dialNumber.removeLast()
+        if haptic {
+            CallHaptics.controlTap()
+        }
+    }
+
+    private func startAcceleratingErase() {
+        eraseTask?.cancel()
+        eraseTask = Task {
+            let startedAt = Date()
+            try? await Task.sleep(nanoseconds: 340_000_000)
+            while !Task.isCancelled {
+                let elapsed = Date().timeIntervalSince(startedAt)
+                let delayNs: UInt64
+                if elapsed < 0.9 {
+                    delayNs = 110_000_000
+                } else if elapsed < 1.8 {
+                    delayNs = 60_000_000
+                } else {
+                    delayNs = 32_000_000
+                }
+                let remaining = await MainActor.run { () -> Bool in
+                    guard self.isPressed, !self.dialNumber.isEmpty else { return false }
+                    self.dialNumber.removeLast()
+                    CallHaptics.controlTap()
+                    return !self.dialNumber.isEmpty
+                }
+                if !remaining { break }
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+        }
+    }
+
+    private func stopErasing() {
+        isPressed = false
+        eraseTask?.cancel()
+        eraseTask = nil
     }
 }
 
@@ -1556,8 +1620,7 @@ struct IosMessagesView: View {
     private var allThreads: [SmsThread] {
         var latestByKey: [String: SmsMessageEntry] = [:]
         for msg in client.smsMessages {
-            let match = ActorClient.phoneMatchKey(msg.address)
-            let key = match.isEmpty ? msg.address : match
+            let key = ActorClient.threadMatchKey(msg.address)
             if let existing = latestByKey[key] {
                 if msg.timestamp >= existing.timestamp {
                     latestByKey[key] = msg
@@ -1567,15 +1630,22 @@ struct IosMessagesView: View {
             }
         }
         return latestByKey
-            .sorted { $0.value.timestamp > $1.value.timestamp }
+            .sorted { a, b in
+                let pinnedA = client.isThreadPinned(address: a.value.address)
+                let pinnedB = client.isThreadPinned(address: b.value.address)
+                if pinnedA != pinnedB {
+                    return pinnedA
+                }
+                return a.value.timestamp > b.value.timestamp
+            }
             .map { SmsThread(id: $0.key, address: $0.value.address, latest: $0.value) }
     }
 
     private func threadContainsOtp(_ thread: SmsThread) -> Bool {
         client.smsMessages.contains { msg in
-            let key = ActorClient.phoneMatchKey(msg.address)
-            let matchesThread = key.isEmpty ? (msg.address == thread.address) : (key == thread.id)
-            return matchesThread && msg.direction != "out" && OtpExtractor.extractCode(from: msg.body, sender: msg.address) != nil
+            ActorClient.threadMatchKey(msg.address) == thread.id &&
+            msg.direction != "out" &&
+            OtpExtractor.extractCode(from: msg.body, sender: msg.address) != nil
         }
     }
 
@@ -1589,9 +1659,8 @@ struct IosMessagesView: View {
                 return true
             }
             return client.smsMessages.contains { msg in
-                let key = ActorClient.phoneMatchKey(msg.address)
-                let matchesThread = key.isEmpty ? (msg.address == thread.address) : (key == thread.id)
-                return matchesThread && msg.body.localizedCaseInsensitiveContains(q)
+                ActorClient.threadMatchKey(msg.address) == thread.id &&
+                msg.body.localizedCaseInsensitiveContains(q)
             }
         }
     }
@@ -1668,6 +1737,7 @@ struct IosMessagesView: View {
                     } else {
                         ForEach(filteredThreads) { thread in
                             let hasLatestOtp = thread.latest.direction != "out" && OtpExtractor.extractCode(from: thread.latest.body, sender: thread.latest.address) != nil
+                            let isPinned = client.isThreadPinned(address: thread.address)
                             NavigationLink(value: thread.address) {
                                 HStack(alignment: .top, spacing: 10) {
                                     Circle()
@@ -1679,10 +1749,15 @@ struct IosMessagesView: View {
                                                 .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
                                         )
                                     VStack(alignment: .leading, spacing: 3) {
-                                        HStack {
+                                        HStack(spacing: 5) {
                                             Text(client.contactName(for: thread.address) ?? thread.address)
                                                 .font(.headline)
                                                 .lineLimit(1)
+                                            if isPinned {
+                                                Image(systemName: "pin.fill")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                            }
                                             if hasLatestOtp {
                                                 Text("OTP")
                                                     .font(.system(size: 10, weight: .bold))
@@ -1704,6 +1779,21 @@ struct IosMessagesView: View {
                                     }
                                 }
                                 .padding(.vertical, 2)
+                            }
+                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                Button {
+                                    client.togglePinThread(address: thread.address)
+                                } label: {
+                                    Label(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash.fill" : "pin.fill")
+                                }
+                                .tint(Color(red: 0.20, green: 0.78, blue: 0.35))
+                            }
+                            .contextMenu {
+                                Button {
+                                    client.togglePinThread(address: thread.address)
+                                } label: {
+                                    Label(isPinned ? "Unpin Chat" : "Pin Chat", systemImage: isPinned ? "pin.slash" : "pin")
+                                }
                             }
                         }
                     }
@@ -1831,10 +1921,9 @@ struct IosSmsThreadView: View {
 
     private var threadMessages: [SmsMessageEntry] {
         if isNewCompose { return [] }
-        let key = ActorClient.phoneMatchKey(activeAddress)
+        let key = ActorClient.threadMatchKey(activeAddress)
         return client.smsMessages.filter {
-            if key.isEmpty { return $0.address == activeAddress }
-            return ActorClient.phoneMatchKey($0.address) == key
+            ActorClient.threadMatchKey($0.address) == key
         }
     }
 
@@ -1898,7 +1987,7 @@ struct IosSmsThreadView: View {
                             let otpCode = msg.direction != "out" ? OtpExtractor.extractCode(from: msg.body, sender: msg.address) : nil
                             let isIncoming = msg.direction != "out"
                             SwipeToReplySmsRow(
-                                enabled: isIncoming,
+                                enabled: true,
                                 onSwipeReply: {
                                     withAnimation(.easeOut(duration: 0.18)) {
                                         replyingTo = msg
@@ -1923,18 +2012,16 @@ struct IosSmsThreadView: View {
                                             )
                                             .cornerRadius(18)
                                             .contextMenu {
-                                                if isIncoming {
-                                                    Button {
-                                                        CallHaptics.controlTap()
-                                                        withAnimation(.easeOut(duration: 0.18)) {
-                                                            replyingTo = msg
-                                                        }
-                                                        if !showEmojiTray {
-                                                            composerFocused = true
-                                                        }
-                                                    } label: {
-                                                        Label("Reply", systemImage: "arrowshape.turn.up.left")
+                                                Button {
+                                                    CallHaptics.controlTap()
+                                                    withAnimation(.easeOut(duration: 0.18)) {
+                                                        replyingTo = msg
                                                     }
+                                                    if !showEmojiTray {
+                                                        composerFocused = true
+                                                    }
+                                                } label: {
+                                                    Label("Reply", systemImage: "arrowshape.turn.up.left")
                                                 }
                                                 Button(role: .destructive) {
                                                     client.deleteSms(msg)
@@ -2001,8 +2088,7 @@ struct IosSmsThreadView: View {
                         didInitSim = true
                     }
                     if !isNewCompose {
-                        let key = ActorClient.phoneMatchKey(activeAddress)
-                        client.activeThreadKey = key.isEmpty ? activeAddress : key
+                        client.activeThreadKey = ActorClient.threadMatchKey(activeAddress)
                         client.markThreadRead(address: activeAddress)
                     }
                     if let last = threadMessages.last {
@@ -2014,8 +2100,7 @@ struct IosSmsThreadView: View {
                 .onDisappear {
                     replyingTo = nil
                     showEmojiTray = false
-                    let key = ActorClient.phoneMatchKey(activeAddress)
-                    let resolved = key.isEmpty ? activeAddress : key
+                    let resolved = ActorClient.threadMatchKey(activeAddress)
                     if client.activeThreadKey == resolved {
                         client.activeThreadKey = nil
                     }
@@ -2087,26 +2172,6 @@ struct IosSmsThreadView: View {
             }
 
             HStack(spacing: 8) {
-                // In-chat SIM selector on the LEFT side of the message box
-                Menu {
-                    ForEach(client.simSlots) { sim in
-                        Button {
-                            messageSimSlot = sim.slotIndex
-                        } label: {
-                            Label("\(sim.label) · \(sim.carrier)", systemImage: messageSimSlot == sim.slotIndex ? "checkmark" : "simcard")
-                        }
-                    }
-                } label: {
-                    Text("SIM \(messageSimSlot + 1)")
-                        .font(.caption.bold())
-                        .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color(red: 0.92, green: 0.99, blue: 0.95))
-                        .cornerRadius(14)
-                }
-                .accessibilityLabel("Select SIM card for message")
-
                 HStack(spacing: 6) {
                     Button {
                         CallHaptics.controlTap()
@@ -2124,7 +2189,7 @@ struct IosSmsThreadView: View {
                             .frame(width: 28, height: 28)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(showEmojiTray ? "Show keyboard" : "Show Android emojis")
+                    .accessibilityLabel(showEmojiTray ? "Show keyboard" : "Show emojis")
 
                     TextField("Message", text: $draft, axis: .vertical)
                         .lineLimit(1...5)
@@ -2137,15 +2202,39 @@ struct IosSmsThreadView: View {
                                 }
                             }
                         )
+
+                    // In-chat SIM selector inside the right side of the text box before Send
+                    Menu {
+                        ForEach(client.simSlots) { sim in
+                            Button {
+                                messageSimSlot = sim.slotIndex
+                            } label: {
+                                Label("\(sim.label) · \(sim.carrier)", systemImage: messageSimSlot == sim.slotIndex ? "checkmark" : "simcard")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "simcard.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("SIM \(messageSimSlot + 1)")
+                                .font(.caption2.bold())
+                        }
+                        .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.16))
+                        .clipShape(Capsule())
+                    }
+                    .accessibilityLabel("Select SIM card for message")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.leading, 10)
+                .padding(.trailing, 8)
+                .padding(.vertical, 7)
                 .background(Color(.secondarySystemBackground))
                 .cornerRadius(20)
 
                 Button {
-                    let target = activeAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let cleaned = EmergencyGuard.sanitize(target)
+                    let cleaned = EmergencyGuard.sanitizeSmsRecipient(activeAddress)
                     let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !cleaned.isEmpty, !trimmedDraft.isEmpty else { return }
                     let body: String
@@ -2168,7 +2257,7 @@ struct IosSmsThreadView: View {
                         .font(.system(size: 32))
                         .foregroundColor(Color(red: 0.20, green: 0.78, blue: 0.35))
                 }
-                .disabled(EmergencyGuard.sanitize(activeAddress).isEmpty || draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(EmergencyGuard.sanitizeSmsRecipient(activeAddress).isEmpty || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -2215,6 +2304,12 @@ struct IosSmsThreadView: View {
                         .disabled(!client.canPlaceCalls)
                     }
                     Menu {
+                        let pinned = client.isThreadPinned(address: activeAddress)
+                        Button {
+                            client.togglePinThread(address: activeAddress)
+                        } label: {
+                            Label(pinned ? "Unpin Chat" : "Pin Chat", systemImage: pinned ? "pin.slash" : "pin")
+                        }
                         let blocked = client.isBlocked(activeAddress)
                         Button(role: blocked ? nil : .destructive) {
                             if blocked {

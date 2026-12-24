@@ -9,6 +9,9 @@ import Contacts
 import CryptoKit
 import Security
 import os
+#if canImport(ActivityKit)
+import ActivityKit
+#endif
 
 private enum PeerConfigKeychain {
     private static let service = "com.trrn.relay.actor.pairing"
@@ -135,8 +138,8 @@ final class ActorClient: ObservableObject {
     @Published var aecEnabled: Bool = true
     @Published var callHapticsEnabled: Bool = true
     @Published var vibrateForIncomingCall: Bool = true
-    @Published var incomingVibratePattern: IncomingVibratePattern = .classic
-    @Published var ringtonePreset: RingtonePreset = .classic
+    @Published var incomingVibratePattern: IncomingVibratePattern = .longCall
+    @Published var ringtonePreset: RingtonePreset = .systemDefault
     @Published var customRingtoneFileName: String? = nil
     @Published var customRingtoneDisplayName: String? = nil
     @Published var smsTonePreset: SmsTonePreset = .glass
@@ -184,10 +187,12 @@ final class ActorClient: ObservableObject {
     @Published var isRingerSilenced: Bool = false
     @Published var recordings: [CallRecordingEntry] = []
     @Published var blockedNumbers: [String] = []
+    @Published var pinnedThreadKeys: [String] = []
     @Published var activeAudioCodec: String = "opus"
     @Published var securityHardened: Bool = true
     @Published var remoteDeviceState: RemoteDeviceState = RemoteDeviceState()
     @Published var deviceControlBusy: Bool = false
+    @Published var dataLiveActivityEnabled: Bool = false
     @Published var mirrorFrame: UIImage? = nil
     @Published var mirrorActive: Bool = false
     @Published var mirrorQuality: String = "smooth"
@@ -283,6 +288,8 @@ final class ActorClient: ObservableObject {
 
     private var replyBubbleDismissTask: Task<Void, Never>?
     private var lastWidgetSnapshot: WidgetMessagesSnapshot? = nil
+    private var lastControlWidgetSnapshot: WidgetControlSnapshot? = nil
+    private var controlCommandObserver: NSObjectProtocol? = nil
     private var seenSmsKeys: Set<String> = []
     private var seenSmsKeyOrder: [String] = []
     private var hasEverSyncedSms: Bool = false
@@ -326,6 +333,8 @@ final class ActorClient: ObservableObject {
         static let peerDeviceId = "actor_peer_device_id"
         static let peerDeviceName = "actor_peer_device_name"
         static let blockedNumbers = "actor_blocked_numbers"
+        static let pinnedThreads = "actor_pinned_threads"
+        static let dataLiveActivityEnabled = "actor_data_live_activity"
     }
 
     init() {
@@ -376,6 +385,8 @@ final class ActorClient: ObservableObject {
         self.peerDeviceName = savedPeerName
         self.selectedSimSlot = defaults.integer(forKey: Keys.simSlot)
         self.blockedNumbers = defaults.stringArray(forKey: Keys.blockedNumbers) ?? []
+        self.pinnedThreadKeys = defaults.stringArray(forKey: Keys.pinnedThreads) ?? []
+        self.dataLiveActivityEnabled = defaults.bool(forKey: Keys.dataLiveActivityEnabled)
         if defaults.object(forKey: Keys.aecEnabled) != nil {
             self.aecEnabled = defaults.bool(forKey: Keys.aecEnabled)
         }
@@ -397,7 +408,7 @@ final class ActorClient: ObservableObject {
         self.customRingtoneFileName = defaults.string(forKey: Keys.customRingtoneFileName)
         self.customRingtoneDisplayName = defaults.string(forKey: Keys.customRingtoneDisplayName)
         if self.ringtonePreset == .custom && !NotificationHelper.shared.customRingtoneExists(fileName: self.customRingtoneFileName) {
-            self.ringtonePreset = .classic
+            self.ringtonePreset = .systemDefault
             self.customRingtoneFileName = nil
             self.customRingtoneDisplayName = nil
         }
@@ -568,17 +579,50 @@ final class ActorClient: ObservableObject {
         }
 
         BackgroundKeepAlive.shared.setEnabled(isBound && keepAliveWhileLocked)
+        registerWidgetControlBridge()
         syncAppBadge()
+        syncControlWidgetSnapshot()
+    }
+
+    private func registerWidgetControlBridge() {
+        SharedControlCommandBridge.shared.registerHandler { [weak self] action, value in
+            Task { @MainActor in
+                self?.sendDeviceControl(action: action, value: value)
+            }
+        }
+        if controlCommandObserver == nil {
+            controlCommandObserver = NotificationCenter.default.addObserver(
+                forName: Notification.Name("trrnWidgetControlCommand"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.consumePendingWidgetControlCommands()
+                }
+            }
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                nil,
+                { _, _, _, _, _ in
+                    NotificationCenter.default.post(name: Notification.Name("trrnWidgetControlCommand"), object: nil)
+                },
+                SharedControlCommandBridge.darwinNotificationName as CFString,
+                nil,
+                .deliverImmediately
+            )
+        }
     }
 
     func handleAppBecameActive() {
         syncAppBadge()
+        syncControlWidgetSnapshot()
         guard isBound else { return }
         if callState == .idle && keepAliveWhileLocked {
             BackgroundKeepAlive.shared.ensureRunningIfEnabled()
         }
         if connectionState == .connected && isSocketAlive {
             sendHeartbeatProbe()
+            consumePendingWidgetControlCommands()
             // Only re-sync when stale; live Android observers push changes immediately
             if Date().timeIntervalSince(lastFullSyncAt) > 120 {
                 syncAllDataSilently()
@@ -611,8 +655,7 @@ final class ActorClient: ObservableObject {
     func syncWidgetSnapshot() {
         var latestByKey: [String: SmsMessageEntry] = [:]
         for msg in smsMessages {
-            let match = Self.phoneMatchKey(msg.address)
-            let key = match.isEmpty ? msg.address : match
+            let key = Self.threadMatchKey(msg.address)
             if let existing = latestByKey[key] {
                 if msg.timestamp >= existing.timestamp {
                     latestByKey[key] = msg
@@ -661,6 +704,130 @@ final class ActorClient: ObservableObject {
         SharedWidgetStore.save(snapshot)
     }
 
+    func syncControlWidgetSnapshot(forceReload: Bool = false) {
+        let snap = WidgetControlSnapshot(
+            isConnected: connectionState == .connected && isSocketAlive,
+            peerName: peerDeviceName,
+            mobileDataEnabled: remoteDeviceState.mobileDataEnabled,
+            dataSimSlot: remoteDeviceState.dataSimSlot,
+            hotspotEnabled: remoteDeviceState.hotspotEnabled,
+            wifiEnabled: remoteDeviceState.wifiEnabled,
+            bluetoothEnabled: remoteDeviceState.bluetoothEnabled,
+            airplaneModeEnabled: remoteDeviceState.airplaneModeEnabled,
+            flashlightEnabled: remoteDeviceState.flashlightEnabled,
+            ringerMode: remoteDeviceState.ringerMode,
+            batteryPercent: remoteDeviceState.batteryPercent,
+            batteryCharging: remoteDeviceState.batteryCharging,
+            screenOn: remoteDeviceState.screenOn,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        if !forceReload, let prev = lastControlWidgetSnapshot {
+            let same = prev.isConnected == snap.isConnected &&
+                prev.peerName == snap.peerName &&
+                prev.mobileDataEnabled == snap.mobileDataEnabled &&
+                prev.dataSimSlot == snap.dataSimSlot &&
+                prev.hotspotEnabled == snap.hotspotEnabled &&
+                prev.wifiEnabled == snap.wifiEnabled &&
+                prev.bluetoothEnabled == snap.bluetoothEnabled &&
+                prev.airplaneModeEnabled == snap.airplaneModeEnabled &&
+                prev.flashlightEnabled == snap.flashlightEnabled &&
+                prev.ringerMode == snap.ringerMode &&
+                prev.batteryPercent == snap.batteryPercent &&
+                prev.batteryCharging == snap.batteryCharging &&
+                prev.screenOn == snap.screenOn
+            if same { return }
+        }
+        lastControlWidgetSnapshot = snap
+        SharedWidgetStore.saveControlState(snap, reloadWidgets: true)
+        syncDataLiveActivityIfNeeded()
+    }
+
+    func consumePendingWidgetControlCommands() {
+        guard connectionState == .connected && isSocketAlive else { return }
+        let pending = SharedWidgetStore.consumePendingCommands()
+        for cmd in pending {
+            sendDeviceControl(action: cmd.action, value: cmd.value)
+        }
+    }
+
+    func setDataLiveActivity(enabled: Bool) {
+        dataLiveActivityEnabled = enabled
+        defaults.set(enabled, forKey: Keys.dataLiveActivityEnabled)
+        #if canImport(ActivityKit)
+        if #available(iOS 16.2, *) {
+            if enabled {
+                guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+                    dataLiveActivityEnabled = false
+                    defaults.set(false, forKey: Keys.dataLiveActivityEnabled)
+                    remoteDeviceState.lastStatusMessage = "Enable Live Activities in iPhone Settings → Phone."
+                    return
+                }
+                let state = currentLiveActivityState()
+                let existing = Activity<AndroidDataAttributes>.activities
+                if existing.isEmpty {
+                    let attrs = AndroidDataAttributes(deviceName: peerDeviceName)
+                    do {
+                        _ = try Activity.request(
+                            attributes: attrs,
+                            content: .init(state: state, staleDate: nil)
+                        )
+                        remoteDeviceState.lastStatusMessage = "Notification Panel Data Toggle enabled."
+                    } catch {
+                        dataLiveActivityEnabled = false
+                        defaults.set(false, forKey: Keys.dataLiveActivityEnabled)
+                        remoteDeviceState.lastStatusMessage = "Could not start Live Activity: \(error.localizedDescription)"
+                    }
+                } else {
+                    Task {
+                        for act in existing {
+                            await act.update(using: state)
+                        }
+                    }
+                }
+            } else {
+                let existing = Activity<AndroidDataAttributes>.activities
+                Task {
+                    for act in existing {
+                        await act.end(dismissalPolicy: .immediate)
+                    }
+                }
+                remoteDeviceState.lastStatusMessage = "Notification Panel Data Toggle hidden."
+            }
+        }
+        #endif
+    }
+
+    private func syncDataLiveActivityIfNeeded() {
+        #if canImport(ActivityKit)
+        if #available(iOS 16.2, *) {
+            let existing = Activity<AndroidDataAttributes>.activities
+            guard !existing.isEmpty else { return }
+            let state = currentLiveActivityState()
+            Task {
+                for act in existing {
+                    await act.update(using: state)
+                }
+            }
+        }
+        #endif
+    }
+
+    #if canImport(ActivityKit)
+    @available(iOS 16.2, *)
+    private func currentLiveActivityState() -> AndroidDataAttributes.ContentState {
+        AndroidDataAttributes.ContentState(
+            isConnected: connectionState == .connected && isSocketAlive,
+            mobileDataEnabled: remoteDeviceState.mobileDataEnabled,
+            dataSimSlot: remoteDeviceState.dataSimSlot,
+            batteryPercent: remoteDeviceState.batteryPercent,
+            batteryCharging: remoteDeviceState.batteryCharging,
+            wifiEnabled: remoteDeviceState.wifiEnabled,
+            hotspotEnabled: remoteDeviceState.hotspotEnabled,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+    }
+    #endif
+
     func handleIncomingUrl(_ url: URL) {
         guard url.scheme?.lowercased() == "simplecallphone" else { return }
         let host = (url.host ?? "").lowercased()
@@ -687,6 +854,13 @@ final class ActorClient: ObservableObject {
             requestedTab = 2
         case "recents", "calls":
             requestedTab = 0
+        case "control":
+            requestedTab = 5
+            if let action = components?.queryItems?.first(where: { $0.name == "action" })?.value,
+               let value = components?.queryItems?.first(where: { $0.name == "value" })?.value,
+               !action.isEmpty {
+                sendDeviceControl(action: action, value: value)
+            }
         default:
             requestedTab = 3
         }
@@ -902,8 +1076,8 @@ final class ActorClient: ObservableObject {
         defaults.removeObject(forKey: Keys.customRingtoneFileName)
         defaults.removeObject(forKey: Keys.customRingtoneDisplayName)
         if ringtonePreset == .custom {
-            ringtonePreset = .classic
-            defaults.set(RingtonePreset.classic.rawValue, forKey: Keys.ringtonePreset)
+            ringtonePreset = .systemDefault
+            defaults.set(RingtonePreset.systemDefault.rawValue, forKey: Keys.ringtonePreset)
         }
         applyRingtoneToCallKit()
         soundStatusMessage = "Custom ringtone removed. Using \(ringtonePreset.label)."
@@ -998,9 +1172,9 @@ final class ActorClient: ObservableObject {
     }
 
     func isBlocked(_ raw: String) -> Bool {
-        let key = Self.phoneMatchKey(raw)
+        let key = Self.threadMatchKey(raw)
         if key.isEmpty { return false }
-        return blockedNumbers.contains { Self.phoneMatchKey($0) == key }
+        return blockedNumbers.contains { Self.threadMatchKey($0) == key }
     }
 
     func blockNumber(_ raw: String) {
@@ -1014,10 +1188,28 @@ final class ActorClient: ObservableObject {
     }
 
     func unblockNumber(_ raw: String) {
-        let key = Self.phoneMatchKey(raw)
-        blockedNumbers.removeAll { Self.phoneMatchKey($0) == key }
+        let key = Self.threadMatchKey(raw)
+        blockedNumbers.removeAll { Self.threadMatchKey($0) == key }
         defaults.set(blockedNumbers, forKey: Keys.blockedNumbers)
         sendEnvelope(SignalingEnvelope(type: "UNBLOCK_NUMBER", deviceId: deviceId, blockedNumber: raw))
+    }
+
+    func isThreadPinned(address: String) -> Bool {
+        let key = Self.threadMatchKey(address)
+        guard !key.isEmpty else { return false }
+        return pinnedThreadKeys.contains(key)
+    }
+
+    func togglePinThread(address: String) {
+        let key = Self.threadMatchKey(address)
+        guard !key.isEmpty else { return }
+        CallHaptics.controlTap()
+        if let idx = pinnedThreadKeys.firstIndex(of: key) {
+            pinnedThreadKeys.remove(at: idx)
+        } else {
+            pinnedThreadKeys.insert(key, at: 0)
+        }
+        defaults.set(pinnedThreadKeys, forKey: Keys.pinnedThreads)
     }
 
     func rememberKnownAddresses(_ incoming: [String]) {
@@ -1333,7 +1525,23 @@ final class ActorClient: ObservableObject {
             remoteDeviceState.lastStatusMessage = "Not connected to Android phone."
             return
         }
-        deviceControlBusy = true
+        // Optimistic immediate UI & widget update for snappy controls (confirmed by Android DEVICE_STATE)
+        let boolVal = (value ?? "").lowercased() == "true"
+        switch action.lowercased() {
+        case "mobile_data": remoteDeviceState.mobileDataEnabled = boolVal
+        case "data_sim": remoteDeviceState.dataSimSlot = Int(value ?? "0") ?? remoteDeviceState.dataSimSlot
+        case "hotspot": remoteDeviceState.hotspotEnabled = boolVal
+        case "wifi": remoteDeviceState.wifiEnabled = boolVal
+        case "bluetooth": remoteDeviceState.bluetoothEnabled = boolVal
+        case "airplane_mode": remoteDeviceState.airplaneModeEnabled = boolVal
+        case "flashlight": remoteDeviceState.flashlightEnabled = boolVal
+        case "ringer_mode": remoteDeviceState.ringerMode = (value ?? "normal").lowercased()
+        case "screen_wake": remoteDeviceState.screenOn = true
+        case "screen_lock": remoteDeviceState.screenOn = false
+        default: break
+        }
+        deviceControlBusy = false
+        syncControlWidgetSnapshot()
         sendEnvelope(
             SignalingEnvelope(
                 type: "DEVICE_CONTROL",
@@ -1700,7 +1908,7 @@ final class ActorClient: ObservableObject {
         replacingEntryId: String? = nil,
         replacingRequestId: String? = nil
     ) {
-        let cleaned = EmergencyGuard.sanitize(rawNumber)
+        let cleaned = EmergencyGuard.sanitizeSmsRecipient(rawNumber)
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !trimmedBody.isEmpty else { return }
         let slot = simSlot ?? selectedSimSlot
@@ -2557,6 +2765,9 @@ final class ActorClient: ObservableObject {
             } else {
                 pendingPostCallSync = true
             }
+            requestDeviceState()
+            syncControlWidgetSnapshot(forceReload: true)
+            consumePendingWidgetControlCommands()
 
         case "AUTH_ERROR":
             pendingPasscode = nil
@@ -2976,6 +3187,7 @@ final class ActorClient: ObservableObject {
             if let msg = env.message, !msg.isEmpty { updated.lastStatusMessage = msg }
             updated.lastUpdatedAt = Date()
             remoteDeviceState = updated
+            syncControlWidgetSnapshot()
 
         case "SCREEN_MIRROR_STATE":
             if let active = env.mirrorActive {
@@ -3080,7 +3292,7 @@ final class ActorClient: ObservableObject {
                 if vibrateForIncomingSms && callState == .idle {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 }
-                let incomingKey = Self.phoneMatchKey(from)
+                let incomingKey = Self.threadMatchKey(from)
                 let sameThreadOpen = !incomingKey.isEmpty && activeThreadKey == incomingKey
                 if callState == .idle && !sameThreadOpen {
                     let bubble = IncomingReplyBubble(
@@ -3123,6 +3335,7 @@ final class ActorClient: ObservableObject {
         isSocketAlive = false
         mirrorActive = false
         mirrorFps = 0
+        syncControlWidgetSnapshot()
         if apkUploadInProgress {
             apkUploadTask?.cancel()
             apkUploadInProgress = false
@@ -3653,6 +3866,7 @@ final class ActorClient: ObservableObject {
         isBound = false
         activeSessionToken = nil
         errorBanner = nil
+        syncControlWidgetSnapshot(forceReload: true)
         startDiscovery()
     }
 
@@ -3826,6 +4040,15 @@ final class ActorClient: ObservableObject {
     nonisolated static func phoneMatchKey(_ raw: String) -> String {
         let digits = raw.filter(\.isNumber)
         return digits.count > 10 ? String(digits.suffix(10)) : digits
+    }
+
+    nonisolated static func threadMatchKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(where: { $0.isLetter }) {
+            return trimmed.lowercased()
+        }
+        let key = phoneMatchKey(trimmed)
+        return key.isEmpty ? trimmed.lowercased() : key
     }
 
     nonisolated private static func cleanHostString(_ raw: String) -> String {

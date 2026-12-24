@@ -319,5 +319,19 @@ struct MessagesWidget: Widget {
 struct MessagesWidgetBundle: WidgetBundle {
     var body: some Widget {
         MessagesWidget()
+        AndroidAllControlsWidget()
+        if #available(iOS 17.0, *) {
+            AndroidSingleControlWidget()
+        }
+        #if canImport(ActivityKit)
+        if #available(iOS 16.2, *) {
+            AndroidDataLiveActivity()
+        }
+        #endif
+        #if compiler(>=6.0)
+        if #available(iOS 18.0, *) {
+            AndroidMobileDataControlWidget()
+        }
+        #endif
     }
 }

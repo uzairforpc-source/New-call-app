@@ -31,11 +31,12 @@ class ScreenMirrorManager(private val context: Context) {
         val wireCode: Byte,
         val targetMaxDim: Int,
         val jpegQuality: Int,
-        val frameIntervalMs: Long
+        val frameIntervalMs: Long,
+        val expectedFpsLabel: String
     ) {
-        SMOOTH("smooth", 1, 960, 56, 20L),
-        BALANCED("balanced", 2, 640, 48, 60L),
-        SAVER("saver", 3, 400, 38, 160L);
+        SMOOTH("smooth", 1, 780, 48, 8L, "~20–30 FPS"),
+        BALANCED("balanced", 2, 560, 42, 48L, "~12–18 FPS"),
+        SAVER("saver", 3, 380, 34, 120L, "~6–10 FPS");
 
         companion object {
             fun fromString(raw: String?): Quality = when (raw?.lowercase()) {
@@ -46,17 +47,31 @@ class ScreenMirrorManager(private val context: Context) {
         }
     }
 
+    private data class CapturedFrame(
+        val pixels: IntArray,
+        val outW: Int,
+        val outH: Int,
+        val origW: Int,
+        val origH: Int,
+        val quality: Quality,
+        val hash: Long
+    )
+
     private val running = AtomicBoolean(false)
     private val qualityRef = AtomicReference(Quality.SMOOTH)
     private val seqCounter = AtomicInteger(0)
 
     @Volatile private var captureThread: Thread? = null
+    @Volatile private var encodeThread: Thread? = null
     @Volatile private var captureProcess: Process? = null
     @Volatile private var inputProcess: Process? = null
     @Volatile private var inputWriter: OutputStreamWriter? = null
     @Volatile private var screenWakeLock: PowerManager.WakeLock? = null
     @Volatile private var lastScreenWidth: Int = 1080
     @Volatile private var lastScreenHeight: Int = 2400
+
+    private val framePipeLock = Object()
+    private var pendingCapturedFrame: CapturedFrame? = null
 
     private val inputExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "SimpleCall-MirrorInput").apply { isDaemon = true }
@@ -87,7 +102,7 @@ class ScreenMirrorManager(private val context: Context) {
         if (running.getAndSet(true)) {
             acquireScreenWakeLock()
             val (w, h) = currentScreenSize
-            onStateChanged(true, w, h, "Screen mirror active (${qualityRef.get().id}).")
+            onStateChanged(true, w, h, "Screen mirror active (${qualityRef.get().expectedFpsLabel}).")
             return
         }
 
@@ -102,11 +117,83 @@ class ScreenMirrorManager(private val context: Context) {
         prewarmInputShellAndWakeIfNeeded()
 
         seqCounter.set(0)
+        synchronized(framePipeLock) {
+            pendingCapturedFrame = null
+        }
+
+        // Stage 2: Dedicated asynchronous JPEG encoder & sender thread so Stage 1 capture runs continuously
+        val encThread = Thread({
+            var reusableBitmap: Bitmap? = null
+            var lastSentHash = 0L
+            var lastSentTimeMs = 0L
+            var announced = false
+            val jpegOut = ByteArrayOutputStream(48 * 1024)
+            try {
+                while (running.get() && !Thread.currentThread().isInterrupted) {
+                    val frame: CapturedFrame? = synchronized(framePipeLock) {
+                        while (pendingCapturedFrame == null && running.get()) {
+                            framePipeLock.wait(250L)
+                        }
+                        val next = pendingCapturedFrame
+                        pendingCapturedFrame = null
+                        next
+                    }
+                    if (frame == null || !running.get()) break
+
+                    val now = System.currentTimeMillis()
+                    if (frame.hash == lastSentHash && now - lastSentTimeMs < 900L) {
+                        continue
+                    }
+
+                    val bmp = reusableBitmap?.takeIf {
+                        !it.isRecycled && it.width == frame.outW && it.height == frame.outH
+                    } ?: run {
+                        reusableBitmap?.recycle()
+                        Bitmap.createBitmap(frame.outW, frame.outH, Bitmap.Config.RGB_565).also {
+                            reusableBitmap = it
+                        }
+                    }
+                    bmp.setPixels(frame.pixels, 0, frame.outW, 0, 0, frame.outW, frame.outH)
+                    jpegOut.reset()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, frame.quality.jpegQuality, jpegOut)
+
+                    val jpegBytes = jpegOut.toByteArray()
+                    val seq = seqCounter.incrementAndGet()
+                    val packet = packBinaryFrame(
+                        quality = frame.quality,
+                        screenWidth = frame.origW,
+                        screenHeight = frame.origH,
+                        seq = seq,
+                        jpegPayload = jpegBytes
+                    )
+                    lastSentHash = frame.hash
+                    lastSentTimeMs = System.currentTimeMillis()
+
+                    if (!announced) {
+                        announced = true
+                        onStateChanged(true, frame.origW, frame.origH, "Live screen mirror active (${frame.quality.expectedFpsLabel}).")
+                    }
+                    onFrame(packet, frame.origW, frame.origH, seq)
+                }
+            } catch (_: InterruptedException) {
+                // Normal stop
+            } finally {
+                runCatching { reusableBitmap?.recycle() }
+            }
+        }, "SimpleCall-MirrorEncode").apply {
+            priority = Thread.MAX_PRIORITY
+            isDaemon = true
+            start()
+        }
+        encodeThread = encThread
+
+        // Stage 1: Dedicated capture thread using RAM-backed tmpfs (/dev) with disk fallback and zero subshell forks
         val t = Thread({
             var proc: Process? = null
             var reusableRowBuf = ByteArray(0)
-            var reusableOutPixels = IntArray(0)
-            var reusableBitmap: Bitmap? = null
+            var pixelPoolA = IntArray(0)
+            var pixelPoolB = IntArray(0)
+            var usePoolA = true
             try {
                 proc = ProcessBuilder("su")
                     .redirectErrorStream(false)
@@ -114,30 +201,30 @@ class ScreenMirrorManager(private val context: Context) {
                 captureProcess = proc
 
                 val writer = OutputStreamWriter(proc.outputStream, Charsets.UTF_8)
-                val bis = BufferedInputStream(proc.inputStream, 131072)
+                val bis = BufferedInputStream(proc.inputStream, 262144)
 
-                // Persistent root loop supporting zero-PNG-overhead RAW capture with instant PNG fallback
+                // Prefer /dev (RAM tmpfs) for near-zero disk write latency; fall back to /data/local/tmp
                 writer.write(
-                    "RAW_F=\"/data/local/tmp/.trrn_mirror.raw\"\n" +
-                        "PNG_F=\"/data/local/tmp/.trrn_mirror.png\"\n" +
+                    "BASE_DIR=\"/dev\"\n" +
+                        "if ! touch \"\$BASE_DIR/.trrn_t\" 2>/dev/null; then BASE_DIR=\"/data/local/tmp\"; else rm -f \"\$BASE_DIR/.trrn_t\"; fi\n" +
+                        "RAW_F=\"\$BASE_DIR/.trrn_mirror.raw\"\n" +
+                        "PNG_F=\"\$BASE_DIR/.trrn_mirror.png\"\n" +
                         "while IFS= read -r CMD; do\n" +
                         "  [ \"\$CMD\" = \"STOP\" ] && break\n" +
                         "  if [ \"\$CMD\" = \"RAW\" ]; then\n" +
                         "    if screencap \"\$RAW_F\" 2>/dev/null; then\n" +
-                        "      SZ=\$(wc -c < \"\$RAW_F\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
-                        "      [ -z \"\$SZ\" ] && SZ=\$(stat -c %s \"\$RAW_F\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
-                        "      [ -z \"\$SZ\" ] && SZ=0\n" +
-                        "      printf \"RAW %s\\n\" \"\$SZ\"\n" +
+                        "      SZ=\$(stat -c %s \"\$RAW_F\" 2>/dev/null)\n" +
+                        "      [ -z \"\$SZ\" ] && SZ=\$(wc -c < \"\$RAW_F\" 2>/dev/null)\n" +
+                        "      printf \"RAW %s\\n\" \"\${SZ:-0}\"\n" +
                         "      cat \"\$RAW_F\"\n" +
                         "    else\n" +
                         "      printf \"ERR 0\\n\"\n" +
                         "    fi\n" +
                         "  else\n" +
                         "    if screencap -p \"\$PNG_F\" 2>/dev/null; then\n" +
-                        "      SZ=\$(wc -c < \"\$PNG_F\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
-                        "      [ -z \"\$SZ\" ] && SZ=\$(stat -c %s \"\$PNG_F\" 2>/dev/null | tr -d ' \\t\\r\\n')\n" +
-                        "      [ -z \"\$SZ\" ] && SZ=0\n" +
-                        "      printf \"PNG %s\\n\" \"\$SZ\"\n" +
+                        "      SZ=\$(stat -c %s \"\$PNG_F\" 2>/dev/null)\n" +
+                        "      [ -z \"\$SZ\" ] && SZ=\$(wc -c < \"\$PNG_F\" 2>/dev/null)\n" +
+                        "      printf \"PNG %s\\n\" \"\${SZ:-0}\"\n" +
                         "      cat \"\$PNG_F\"\n" +
                         "    else\n" +
                         "      printf \"ERR 0\\n\"\n" +
@@ -148,17 +235,15 @@ class ScreenMirrorManager(private val context: Context) {
                 )
                 writer.flush()
 
-                var announced = false
                 var useRawCapture = true
                 var consecutiveErrors = 0
                 var loopCounter = 0
-                val jpegOut = ByteArrayOutputStream(64 * 1024)
                 val hdrBuf = ByteArray(12)
 
                 while (running.get() && !Thread.currentThread().isInterrupted) {
                     val frameStart = System.currentTimeMillis()
                     loopCounter++
-                    if (loopCounter % 15 == 1) {
+                    if (loopCounter % 20 == 1) {
                         ensureScreenAwakeDuringMirror()
                     }
 
@@ -168,7 +253,7 @@ class ScreenMirrorManager(private val context: Context) {
                     val headerLine = readAsciiLine(bis) ?: break
                     val parts = headerLine.trim().split(' ')
                     val tag = parts.getOrNull(0).orEmpty()
-                    val payloadSize = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                    val payloadSize = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
 
                     if ((tag != "RAW" && tag != "PNG") || payloadSize <= 0 || payloadSize > 64 * 1024 * 1024) {
                         if (payloadSize > 0 && payloadSize <= 64 * 1024 * 1024) {
@@ -183,14 +268,17 @@ class ScreenMirrorManager(private val context: Context) {
                             onStateChanged(false, w, h, "Could not capture Android screen.")
                             break
                         }
-                        Thread.sleep(60L)
+                        Thread.sleep(50L)
                         continue
                     }
 
                     val q = qualityRef.get()
                     var origW = 0
                     var origH = 0
-                    var encodedOk = false
+                    var outW = 0
+                    var outH = 0
+                    var activePixels: IntArray? = null
+                    var sampleHash = 1469598103934665603L
 
                     if (tag == "RAW") {
                         if (payloadSize < 24) {
@@ -221,18 +309,24 @@ class ScreenMirrorManager(private val context: Context) {
 
                         val maxOrig = maxOf(origW, origH)
                         val step = (maxOrig / q.targetMaxDim).coerceAtLeast(1)
-                        val outW = (origW / step).coerceAtLeast(1)
-                        val outH = (origH / step).coerceAtLeast(1)
+                        outW = (origW / step).coerceAtLeast(1)
+                        outH = (origH / step).coerceAtLeast(1)
                         val rowBytes = origW * 4
 
                         if (reusableRowBuf.size < rowBytes) {
                             reusableRowBuf = ByteArray(rowBytes)
                         }
                         val totalOutPixels = outW * outH
-                        if (reusableOutPixels.size < totalOutPixels) {
-                            reusableOutPixels = IntArray(totalOutPixels)
+                        val targetPool = if (usePoolA) {
+                            if (pixelPoolA.size < totalOutPixels) pixelPoolA = IntArray(totalOutPixels)
+                            pixelPoolA
+                        } else {
+                            if (pixelPoolB.size < totalOutPixels) pixelPoolB = IntArray(totalOutPixels)
+                            pixelPoolB
                         }
+                        usePoolA = !usePoolA
 
+                        val stepBytes = step * 4
                         for (y in 0 until outH) {
                             val srcY = y * step
                             readFully(bis, reusableRowBuf, rowBytes)
@@ -242,8 +336,12 @@ class ScreenMirrorManager(private val context: Context) {
                                 val r = reusableRowBuf[px].toInt() and 0xFF
                                 val g = reusableRowBuf[px + 1].toInt() and 0xFF
                                 val b = reusableRowBuf[px + 2].toInt() and 0xFF
-                                reusableOutPixels[rowOffset + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                                px += step * 4
+                                val rgb = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                                targetPool[rowOffset + x] = rgb
+                                if (((x + y) and 7) == 0) {
+                                    sampleHash = (sampleHash xor rgb.toLong()) * 1099511628211L
+                                }
+                                px += stepBytes
                             }
                             val nextSrcY = if (y + 1 < outH) (y + 1) * step else origH
                             val rowsToSkip = nextSrcY - srcY - 1
@@ -251,19 +349,7 @@ class ScreenMirrorManager(private val context: Context) {
                                 skipFully(bis, rowsToSkip.toLong() * rowBytes.toLong())
                             }
                         }
-
-                        val bmp = reusableBitmap?.takeIf {
-                            !it.isRecycled && it.width == outW && it.height == outH
-                        } ?: run {
-                            reusableBitmap?.recycle()
-                            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also {
-                                reusableBitmap = it
-                            }
-                        }
-                        bmp.setPixels(reusableOutPixels, 0, outW, 0, 0, outW, outH)
-                        jpegOut.reset()
-                        bmp.compress(Bitmap.CompressFormat.JPEG, q.jpegQuality, jpegOut)
-                        encodedOk = true
+                        activePixels = targetPool
                         consecutiveErrors = 0
                     } else {
                         val pngBytes = ByteArray(payloadSize)
@@ -296,7 +382,7 @@ class ScreenMirrorManager(private val context: Context) {
                         var scaled: Bitmap? = null
                         val targetBitmap = try {
                             val curMax = maxOf(decoded.width, decoded.height)
-                            if (curMax > q.targetMaxDim + 80) {
+                            if (curMax > q.targetMaxDim + 60) {
                                 val ratio = q.targetMaxDim.toFloat() / curMax.toFloat()
                                 val tw = (decoded.width * ratio).roundToInt().coerceAtLeast(120)
                                 val th = (decoded.height * ratio).roundToInt().coerceAtLeast(120)
@@ -308,33 +394,44 @@ class ScreenMirrorManager(private val context: Context) {
                         } catch (_: Throwable) {
                             decoded
                         }
-
-                        jpegOut.reset()
-                        targetBitmap.compress(Bitmap.CompressFormat.JPEG, q.jpegQuality, jpegOut)
+                        outW = targetBitmap.width
+                        outH = targetBitmap.height
+                        val totalOutPixels = outW * outH
+                        val targetPool = if (usePoolA) {
+                            if (pixelPoolA.size < totalOutPixels) pixelPoolA = IntArray(totalOutPixels)
+                            pixelPoolA
+                        } else {
+                            if (pixelPoolB.size < totalOutPixels) pixelPoolB = IntArray(totalOutPixels)
+                            pixelPoolB
+                        }
+                        usePoolA = !usePoolA
+                        targetBitmap.getPixels(targetPool, 0, outW, 0, 0, outW, outH)
+                        var idx = 0
+                        while (idx < totalOutPixels) {
+                            sampleHash = (sampleHash xor targetPool[idx].toLong()) * 1099511628211L
+                            idx += 13
+                        }
                         if (scaled != null && scaled !== decoded) {
                             scaled.recycle()
                         }
                         decoded.recycle()
-                        encodedOk = true
+                        activePixels = targetPool
                     }
 
-                    if (!encodedOk) continue
-
-                    val jpegBytes = jpegOut.toByteArray()
-                    val seq = seqCounter.incrementAndGet()
-                    val packet = packBinaryFrame(
-                        quality = q,
-                        screenWidth = origW,
-                        screenHeight = origH,
-                        seq = seq,
-                        jpegPayload = jpegBytes
-                    )
-
-                    if (!announced) {
-                        announced = true
-                        onStateChanged(true, origW, origH, "Live screen mirror active (${q.id}).")
+                    if (activePixels != null && outW > 0 && outH > 0) {
+                        synchronized(framePipeLock) {
+                            pendingCapturedFrame = CapturedFrame(
+                                pixels = activePixels,
+                                outW = outW,
+                                outH = outH,
+                                origW = origW,
+                                origH = origH,
+                                quality = q,
+                                hash = sampleHash
+                            )
+                            framePipeLock.notifyAll()
+                        }
                     }
-                    onFrame(packet, origW, origH, seq)
 
                     val elapsed = System.currentTimeMillis() - frameStart
                     val sleepMs = q.frameIntervalMs - elapsed
@@ -351,8 +448,11 @@ class ScreenMirrorManager(private val context: Context) {
                 }
             } finally {
                 running.set(false)
+                synchronized(framePipeLock) {
+                    pendingCapturedFrame = null
+                    framePipeLock.notifyAll()
+                }
                 releaseScreenWakeLock()
-                runCatching { reusableBitmap?.recycle() }
                 runCatching {
                     proc?.outputStream?.write("STOP\n".toByteArray(Charsets.UTF_8))
                     proc?.outputStream?.flush()
@@ -362,10 +462,13 @@ class ScreenMirrorManager(private val context: Context) {
                     captureProcess = null
                 }
                 captureThread = null
+                encodeThread?.interrupt()
+                encodeThread = null
                 val (w, h) = currentScreenSize
                 onStateChanged(false, w, h, null)
             }
         }, "SimpleCall-ScreenMirror").apply {
+            priority = Thread.MAX_PRIORITY
             isDaemon = true
             start()
         }
@@ -374,8 +477,13 @@ class ScreenMirrorManager(private val context: Context) {
 
     fun stop() {
         running.set(false)
+        synchronized(framePipeLock) {
+            pendingCapturedFrame = null
+            framePipeLock.notifyAll()
+        }
         releaseScreenWakeLock()
         captureThread?.interrupt()
+        encodeThread?.interrupt()
         val proc = captureProcess
         captureProcess = null
         runCatching {

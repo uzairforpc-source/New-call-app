@@ -30,6 +30,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     var onVolumeSilence: (() -> Void)?
 
     private var ringPlayer: AVAudioPlayer?
+    private var systemRingTimer: Timer?
     private var previewPlayer: AVAudioPlayer?
     private var onPreviewFinished: (() -> Void)?
     private var vibrateTimer: Timer?
@@ -585,6 +586,19 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     private func fireVibrationBeat(pattern: IncomingVibratePattern) {
         DispatchQueue.main.async {
             switch pattern {
+            case .longCall:
+                // Sustained multi-pulse call vibration so it clearly stands apart from short SMS buzzes
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                let impact = UIImpactFeedbackGenerator(style: .heavy)
+                impact.prepare()
+                impact.impactOccurred(intensity: 1.0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.84) {
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                    impact.impactOccurred(intensity: 1.0)
+                }
             case .classic:
                 AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
             case .heartbeat:
@@ -625,31 +639,39 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
 
     func startRingtone(
         vibrate: Bool = true,
-        ringtonePreset: RingtonePreset = .classic,
+        ringtonePreset: RingtonePreset = .systemDefault,
         customFileName: String? = nil,
-        vibratePattern: IncomingVibratePattern = .classic
+        vibratePattern: IncomingVibratePattern = .longCall
     ) {
         stopRingtone()
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
         try? session.setActive(true)
 
-        let chosenName = soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) ?? "trrn_ring.wav"
-        if let url = soundUrl(for: chosenName), FileManager.default.fileExists(atPath: url.path),
-           let player = try? AVAudioPlayer(contentsOf: url) {
-            player.numberOfLoops = -1
-            player.volume = 1.0
-            player.prepareToPlay()
-            player.play()
-            ringPlayer = player
+        if ringtonePreset == .systemDefault {
+            // Respect "iPhone Default" rather than substituting Classic WAV
+            AudioServicesPlayAlertSound(1005)
+            systemRingTimer = Timer.scheduledTimer(withTimeInterval: 2.6, repeats: true) { _ in
+                AudioServicesPlayAlertSound(1005)
+            }
         } else {
-            let wav = Self.generateClassicRingtoneWav(durationSec: 4.0)
-            if let player = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
+            let chosenName = soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) ?? "trrn_ring.wav"
+            if let url = soundUrl(for: chosenName), FileManager.default.fileExists(atPath: url.path),
+               let player = try? AVAudioPlayer(contentsOf: url) {
                 player.numberOfLoops = -1
                 player.volume = 1.0
                 player.prepareToPlay()
                 player.play()
                 ringPlayer = player
+            } else {
+                let wav = Self.generateClassicRingtoneWav(durationSec: 4.0)
+                if let player = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
+                    player.numberOfLoops = -1
+                    player.volume = 1.0
+                    player.prepareToPlay()
+                    player.play()
+                    ringPlayer = player
+                }
             }
         }
 
@@ -684,6 +706,15 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         try? session.setActive(true)
 
         onPreviewFinished = onFinished
+        if preset == .systemDefault {
+            AudioServicesPlayAlertSound(1005)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.onPreviewFinished?()
+                self?.onPreviewFinished = nil
+                BackgroundKeepAlive.shared.ensureRunningIfEnabled()
+            }
+            return
+        }
         let targetName = soundFileNameForCallKit(preset: preset, customFileName: customFileName) ?? "trrn_ring.wav"
         if let url = soundUrl(for: targetName), FileManager.default.fileExists(atPath: url.path),
            let player = try? AVAudioPlayer(contentsOf: url) {
@@ -742,6 +773,8 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         volumeObservation = nil
         ringPlayer?.stop()
         ringPlayer = nil
+        systemRingTimer?.invalidate()
+        systemRingTimer = nil
         vibrateTimer?.invalidate()
         vibrateTimer = nil
         stopPreview()
@@ -763,7 +796,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     func notifyIncomingCall(
         caller: String,
         simLabel: String,
-        ringtonePreset: RingtonePreset = .classic,
+        ringtonePreset: RingtonePreset = .systemDefault,
         customFileName: String? = nil
     ) {
         let content = UNMutableNotificationContent()
@@ -772,6 +805,8 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         content.body = "Tap Accept to answer or Decline to reject."
         if let name = soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) {
             content.sound = UNNotificationSound(named: UNNotificationSoundName(name))
+        } else if #available(iOS 15.2, *) {
+            content.sound = .defaultRingtone
         } else {
             content.sound = .default
         }

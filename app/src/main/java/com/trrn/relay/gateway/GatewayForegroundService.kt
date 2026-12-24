@@ -2419,9 +2419,12 @@ class GatewayForegroundService : Service() {
                     serviceScope.launch(Dispatchers.IO) {
                         val (ok, msg) = DeviceControlHelper.executeAction(this@GatewayForegroundService, action, value)
                         appendLog("Remote control '$action'=${value ?: ""}: $msg")
-                        // Brief delay so Android settings/radios settle before reading updated state
-                        if (action != "find_phone" && action != "flashlight") {
-                            delay(450L)
+                        val settleMs = when (action.lowercase()) {
+                            "find_phone", "flashlight", "ringer_mode", "screen_lock", "screen_wake" -> 0L
+                            else -> 120L
+                        }
+                        if (settleMs > 0L) {
+                            delay(settleMs)
                         }
                         val snap = DeviceControlHelper.getState(this@GatewayForegroundService, statusMessage = msg)
                         broadcastSignaling(buildDeviceStateEnvelope(snap, reqId, ok))
