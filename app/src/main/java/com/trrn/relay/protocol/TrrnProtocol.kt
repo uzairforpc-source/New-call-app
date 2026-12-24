@@ -249,7 +249,14 @@ data class SignalingEnvelope(
     val touchEndY: Double? = null,
     val touchDurationMs: Int? = null,
     val keyAction: String? = null,
-    val inputText: String? = null
+    val inputText: String? = null,
+    val appVersionName: String? = null,
+    val appVersionCode: Long? = null,
+    val apkFileName: String? = null,
+    val apkPackageName: String? = null,
+    val apkSizeBytes: Long? = null,
+    val apkSha256: String? = null,
+    val apkProgress: Double? = null
 )
 
 @Serializable

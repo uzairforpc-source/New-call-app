@@ -6,6 +6,7 @@ import AVFoundation
 import AudioToolbox
 import UIKit
 import Contacts
+import CryptoKit
 import Security
 import os
 
@@ -192,8 +193,16 @@ final class ActorClient: ObservableObject {
     @Published var mirrorResolution: CGSize = CGSize(width: 1080, height: 2400)
     @Published var mirrorFps: Double = 0
     @Published var mirrorStatusMessage: String? = nil
+    @Published var peerAppVersionName: String = ""
+    @Published var peerAppVersionCode: Int64 = 0
+    @Published var apkUploadInProgress: Bool = false
+    @Published var apkUploadProgress: Double = 0
+    @Published var apkUpdateStatus: String? = nil
+    @Published var apkUpdateError: Bool = false
+    @Published var stagedApkUpdate: StagedApkUpdateInfo? = nil
     private var mirrorFrameTimestamps: [CFAbsoluteTime] = []
     private var mirrorHighestDecodedSeq: UInt32 = 0
+    private var apkUploadTask: Task<Void, Never>? = nil
 
     var isInCall: Bool {
         callState == .dialing || callState == .ringing || callState == .active
@@ -1443,6 +1452,177 @@ final class ActorClient: ObservableObject {
         )
     }
 
+    // MARK: - Remote Android APK Update (.apk or GitHub Actions .zip)
+
+    func uploadAndroidApkUpdate(from url: URL) {
+        guard connectionState == .connected, isSocketAlive, let wsTask = webSocketTask else {
+            apkUpdateError = true
+            apkUpdateStatus = "Connect to your Android phone first before sending an update."
+            return
+        }
+        apkUploadTask?.cancel()
+        stagedApkUpdate = nil
+        apkUpdateError = false
+        apkUploadInProgress = true
+        apkUploadProgress = 0
+        apkUpdateStatus = "Reading selected file..."
+
+        let reqId = UUID().uuidString
+        apkUploadTask = Task { [weak self] in
+            guard let self else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let fileData: Data
+            do {
+                fileData = try Data(contentsOf: url, options: .mappedIfSafe)
+            } catch {
+                await MainActor.run {
+                    self.apkUploadInProgress = false
+                    self.apkUpdateError = true
+                    self.apkUpdateStatus = "Could not open file: \(error.localizedDescription)"
+                }
+                return
+            }
+
+            let fileName = url.lastPathComponent.isEmpty ? "update.apk" : url.lastPathComponent
+            let lower = fileName.lowercased()
+            guard lower.hasSuffix(".apk") || lower.hasSuffix(".zip") else {
+                await MainActor.run {
+                    self.apkUploadInProgress = false
+                    self.apkUpdateError = true
+                    self.apkUpdateStatus = "Please select an .apk file or a GitHub Actions .zip bundle."
+                }
+                return
+            }
+
+            let maxBytes = 150 * 1024 * 1024
+            guard !fileData.isEmpty && fileData.count <= maxBytes else {
+                await MainActor.run {
+                    self.apkUploadInProgress = false
+                    self.apkUpdateError = true
+                    self.apkUpdateStatus = "File must be between 1 byte and 150 MB."
+                }
+                return
+            }
+
+            let digest = SHA256.hash(data: fileData)
+            let shaHex = digest.map { String(format: "%02x", $0) }.joined()
+            let totalBytes = Int64(fileData.count)
+
+            await MainActor.run {
+                self.apkUpdateStatus = "Uploading \(fileName)..."
+                self.sendEnvelope(
+                    SignalingEnvelope(
+                        type: "APK_UPLOAD_START",
+                        deviceId: self.deviceId,
+                        requestId: reqId,
+                        apkFileName: fileName,
+                        apkSizeBytes: totalBytes,
+                        apkSha256: shaHex
+                    )
+                )
+            }
+
+            let chunkSize = 256 * 1024
+            var offset = 0
+            var chunkIndex: UInt32 = 0
+            while offset < fileData.count {
+                if Task.isCancelled { return }
+                let end = min(fileData.count, offset + chunkSize)
+                let slice = fileData.subdata(in: offset..<end)
+
+                var packet = Data(capacity: 8 + slice.count)
+                packet.append(UInt8((ActorConstants.apkUploadMagic >> 8) & 0xFF))
+                packet.append(UInt8(ActorConstants.apkUploadMagic & 0xFF))
+                packet.append(1) // protocol v1
+                packet.append(0)
+                var idxBE = chunkIndex.bigEndian
+                packet.append(Data(bytes: &idxBE, count: 4))
+                packet.append(slice)
+
+                let sendErr: Error? = await withCheckedContinuation { continuation in
+                    wsTask.send(.data(packet)) { error in
+                        continuation.resume(returning: error)
+                    }
+                }
+                if let sendErr {
+                    await MainActor.run {
+                        self.apkUploadInProgress = false
+                        self.apkUpdateError = true
+                        self.apkUpdateStatus = "Upload interrupted: \(sendErr.localizedDescription)"
+                    }
+                    return
+                }
+
+                offset = end
+                chunkIndex &+= 1
+                let pct = Double(offset) / Double(fileData.count)
+                await MainActor.run {
+                    if self.apkUploadInProgress {
+                        self.apkUploadProgress = pct
+                        self.apkUpdateStatus = "Uploading \(fileName) (\(Int(pct * 100))%)..."
+                    }
+                }
+            }
+
+            if Task.isCancelled { return }
+            await MainActor.run {
+                self.apkUploadProgress = 1.0
+                self.apkUpdateStatus = "Verifying APK package on Android..."
+                self.sendEnvelope(
+                    SignalingEnvelope(
+                        type: "APK_UPLOAD_FINISH",
+                        deviceId: self.deviceId,
+                        requestId: reqId
+                    )
+                )
+            }
+        }
+    }
+
+    func confirmInstallStagedApk() {
+        guard let staged = stagedApkUpdate else { return }
+        guard connectionState == .connected else {
+            apkUpdateError = true
+            apkUpdateStatus = "Not connected to Android phone."
+            return
+        }
+        CallHaptics.controlTap()
+        stagedApkUpdate = nil
+        apkUpdateError = false
+        apkUpdateStatus = "Starting silent root install for v\(staged.versionName)..."
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "APK_UPDATE_INSTALL",
+                deviceId: deviceId,
+                requestId: staged.requestId
+            )
+        )
+    }
+
+    func cancelStagedApk() {
+        apkUploadTask?.cancel()
+        let reqId = stagedApkUpdate?.requestId
+        stagedApkUpdate = nil
+        apkUploadInProgress = false
+        apkUploadProgress = 0
+        apkUpdateError = false
+        apkUpdateStatus = "Update cancelled."
+        guard connectionState == .connected else { return }
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "APK_UPDATE_CANCEL",
+                deviceId: deviceId,
+                requestId: reqId
+            )
+        )
+    }
+
     private func handleIncomingBinary(_ data: Data) {
         guard data.count > 12,
               data[0] == UInt8((ActorConstants.screenMagic >> 8) & 0xFF),
@@ -2317,6 +2497,12 @@ final class ActorClient: ObservableObject {
                 peerDeviceName = devName
                 defaults.set(devName, forKey: Keys.peerDeviceName)
             }
+            if let vName = env.appVersionName, !vName.isEmpty {
+                peerAppVersionName = vName
+            }
+            if let vCode = env.appVersionCode, vCode > 0 {
+                peerAppVersionCode = vCode
+            }
             var discovered: [String] = env.knownAddresses ?? []
             if let lip = env.localIp, !lip.isEmpty { discovered.append(lip) }
             if let active = activeHostAddress, !active.isEmpty { discovered.append(active) }
@@ -2709,6 +2895,42 @@ final class ActorClient: ObservableObject {
                 mirrorStatusMessage = msg
             }
 
+        case "APK_UPDATE_READY":
+            apkUploadInProgress = false
+            apkUploadProgress = 1.0
+            apkUpdateError = false
+            apkUpdateStatus = env.message ?? "APK verified and ready to install."
+            if let reqId = env.requestId,
+               let pkg = env.apkPackageName,
+               let vName = env.appVersionName,
+               let vCode = env.appVersionCode {
+                stagedApkUpdate = StagedApkUpdateInfo(
+                    requestId: reqId,
+                    fileName: env.apkFileName ?? "update.apk",
+                    packageName: pkg,
+                    versionName: vName,
+                    versionCode: vCode,
+                    sizeBytes: env.apkSizeBytes ?? 0,
+                    currentVersionName: peerAppVersionName.isEmpty ? nil : peerAppVersionName,
+                    currentVersionCode: peerAppVersionCode > 0 ? peerAppVersionCode : nil
+                )
+            }
+
+        case "APK_INSTALL_STATUS":
+            if let p = env.apkProgress {
+                apkUploadProgress = p
+            }
+            let ok = env.success ?? true
+            apkUpdateError = !ok
+            if !ok {
+                apkUploadTask?.cancel()
+                apkUploadInProgress = false
+                stagedApkUpdate = nil
+            }
+            if let msg = env.message, !msg.isEmpty {
+                apkUpdateStatus = msg
+            }
+
         case "SMS_RECEIVED":
             let from = env.from ?? "Message"
             if isBlocked(from) { return }
@@ -2805,6 +3027,12 @@ final class ActorClient: ObservableObject {
         isSocketAlive = false
         mirrorActive = false
         mirrorFps = 0
+        if apkUploadInProgress {
+            apkUploadTask?.cancel()
+            apkUploadInProgress = false
+            apkUpdateError = true
+            apkUpdateStatus = "Connection lost during APK transfer."
+        }
         connectWatchdogTask?.cancel()
         connectWatchdogTask = nil
         lastServerResponseAt = .distantPast

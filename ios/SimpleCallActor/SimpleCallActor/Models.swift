@@ -18,6 +18,7 @@ enum ActorConstants {
     static let pcmBytesPerFrame: Int = 640
     static let udpMagic: UInt16 = 0x5452 // "TR"
     static let screenMagic: UInt16 = 0x5453 // "TS"
+    static let apkUploadMagic: UInt16 = 0x5441 // "TA"
     static let udpHeaderSize: Int = 12
     static let gcmNonceSize: Int = 12
     static let gcmTagSize: Int = 16
@@ -342,6 +343,24 @@ struct SignalingEnvelope: Codable {
     var touchDurationMs: Int? = nil
     var keyAction: String? = nil
     var inputText: String? = nil
+    var appVersionName: String? = nil
+    var appVersionCode: Int64? = nil
+    var apkFileName: String? = nil
+    var apkPackageName: String? = nil
+    var apkSizeBytes: Int64? = nil
+    var apkSha256: String? = nil
+    var apkProgress: Double? = nil
+}
+
+struct StagedApkUpdateInfo: Equatable {
+    let requestId: String
+    let fileName: String
+    let packageName: String
+    let versionName: String
+    let versionCode: Int64
+    let sizeBytes: Int64
+    let currentVersionName: String?
+    let currentVersionCode: Int64?
 }
 
 struct RemoteDeviceState: Equatable {

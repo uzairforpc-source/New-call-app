@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct IosControlView: View {
     @ObservedObject var client: ActorClient
@@ -9,6 +10,15 @@ struct IosControlView: View {
     @State private var syncNote: String? = nil
     @State private var showMirrorPrecautions = false
     @State private var showScreenMirror = false
+    @State private var showApkImporter = false
+
+    private var apkPickerContentTypes: [UTType] {
+        var types: [UTType] = [.zip, .data]
+        if let apkType = UTType(filenameExtension: "apk") {
+            types.insert(apkType, at: 0)
+        }
+        return types
+    }
 
     private let accentGreen = Color(red: 0.20, green: 0.78, blue: 0.35)
 
@@ -275,6 +285,94 @@ struct IosControlView: View {
                     }
                 }
 
+                // Remote Android APK Self-Updater (.apk or GitHub Actions .zip)
+                Section(
+                    header: Text("Update Android App (APK)"),
+                    footer: Text("Pick a new Phone .apk or downloaded GitHub Actions .zip file from iPhone Files. Only verified updates for this Phone app are accepted and installed silently via root.")
+                ) {
+                    if !client.peerAppVersionName.isEmpty {
+                        LabeledContent(
+                            "Current Android Version",
+                            value: "v\(client.peerAppVersionName) (Build \(client.peerAppVersionCode))"
+                        )
+                    }
+
+                    Button {
+                        CallHaptics.controlTap()
+                        showApkImporter = true
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label(
+                                client.apkUploadInProgress ? "Uploading Update..." : "Select Updated APK / Zip",
+                                systemImage: "arrow.down.app.fill"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accentGreen)
+                    .disabled(!isConnected || client.apkUploadInProgress)
+                    .fileImporter(
+                        isPresented: $showApkImporter,
+                        allowedContentTypes: apkPickerContentTypes,
+                        allowsMultipleSelection: false
+                    ) { result in
+                        switch result {
+                        case .success(let urls):
+                            if let first = urls.first {
+                                client.uploadAndroidApkUpdate(from: first)
+                            }
+                        case .failure(let error):
+                            client.apkUpdateError = true
+                            client.apkUpdateStatus = "Could not open file: \(error.localizedDescription)"
+                        }
+                    }
+
+                    if client.apkUploadInProgress {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: client.apkUploadProgress, total: 1.0)
+                                .tint(accentGreen)
+                            Text("\(Int(client.apkUploadProgress * 100))% uploaded")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if let status = client.apkUpdateStatus, !status.isEmpty {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundColor(client.apkUpdateError ? .red : accentGreen)
+                    }
+                }
+                .alert(
+                    "Install Android App Update?",
+                    isPresented: Binding(
+                        get: { client.stagedApkUpdate != nil },
+                        set: { shown in
+                            if !shown && client.stagedApkUpdate != nil {
+                                client.cancelStagedApk()
+                            }
+                        }
+                    ),
+                    presenting: client.stagedApkUpdate
+                ) { _ in
+                    Button("Cancel", role: .cancel) {
+                        client.cancelStagedApk()
+                    }
+                    Button("Install Silently via Root") {
+                        client.confirmInstallStagedApk()
+                    }
+                } message: { info in
+                    let sizeMb = String(format: "%.1f MB", Double(info.sizeBytes) / (1024.0 * 1024.0))
+                    let curLine = (info.currentVersionName != nil && info.currentVersionCode != nil)
+                        ? "\nCurrent: v\(info.currentVersionName!) (Build \(info.currentVersionCode!))"
+                        : ""
+                    Text("Package: \(info.packageName)\nNew: v\(info.versionName) (Build \(info.versionCode))\(curLine)\nSize: \(sizeMb)\n\nAndroid will install silently and reconnect automatically in a few seconds.")
+                }
+
                 // Screen Mirror & Remote Control (last section, with precautions)
                 Section(
                     header: Text("Screen Mirror & Control"),
@@ -305,6 +403,15 @@ struct IosControlView: View {
                     .tint(accentGreen)
                     .disabled(!isConnected)
                 }
+                .alert("Screen Mirror Precautions", isPresented: $showMirrorPrecautions) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("I Understand — Start Mirror") {
+                        client.startScreenMirror(quality: client.mirrorQuality)
+                        showScreenMirror = true
+                    }
+                } message: {
+                    Text("1. Everything on your Android screen (chats, OTPs, banking apps) will be visible on this iPhone.\n2. Every tap or swipe directly controls your Android phone—you can pause touches anytime with Touch Lock.\n3. Live streaming uses extra Android battery; tap Stop when finished.")
+                }
             }
             .navigationTitle("Control")
             .onAppear {
@@ -328,15 +435,6 @@ struct IosControlView: View {
                 }
             } message: {
                 Text("This turns off cellular, Wi-Fi, and Hotspot on your Android phone and will disconnect this app.")
-            }
-            .alert("Screen Mirror Precautions", isPresented: $showMirrorPrecautions) {
-                Button("Cancel", role: .cancel) {}
-                Button("I Understand — Start Mirror") {
-                    client.startScreenMirror(quality: client.mirrorQuality)
-                    showScreenMirror = true
-                }
-            } message: {
-                Text("1. Everything on your Android screen (chats, OTPs, banking apps) will be visible on this iPhone.\n2. Every tap or swipe directly controls your Android phone—you can pause touches anytime with Touch Lock.\n3. Live streaming uses extra Android battery; tap Stop when finished.")
             }
             .fullScreenCover(isPresented: $showScreenMirror) {
                 IosScreenMirrorSheet(client: client, isPresented: $showScreenMirror)

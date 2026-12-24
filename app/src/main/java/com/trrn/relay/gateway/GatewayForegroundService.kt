@@ -75,6 +75,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -169,6 +170,8 @@ class GatewayForegroundService : Service() {
     private val clientSyncJobs = ConcurrentHashMap<WebSocket, Job>()
     private val mirrorSubscribers = ConcurrentHashMap.newKeySet<WebSocket>()
     private lateinit var screenMirrorManager: ScreenMirrorManager
+    private lateinit var apkUpdateManager: ApkUpdateManager
+    @Volatile private var apkUploadOwner: WebSocket? = null
     private var clientWatchdogJob: Job? = null
     @Volatile private var lastTerminalUdpAddress: InetSocketAddress? = null
     private val udpSequence = AtomicInteger(0)
@@ -210,6 +213,7 @@ class GatewayForegroundService : Service() {
         virtualAudioRouter.setTestMode(prefs.getSpeakerLeakTestMode())
         callRecorder = CallRecorder(this)
         screenMirrorManager = ScreenMirrorManager(this)
+        apkUpdateManager = ApkUpdateManager(this)
         audioBridge.onDownlinkTap = { frame -> callRecorder.onDownlinkFrame(frame) }
         audioBridge.onUplinkTap = { frame -> callRecorder.onUplinkFrame(frame) }
         TelecomStateRegistry.onWaitingCallChanged = { wNum, wReqId ->
@@ -1639,10 +1643,13 @@ class GatewayForegroundService : Service() {
 
     private fun buildHostStatusEnvelope(): SignalingEnvelope {
         val s = _state.value
+        val (vName, vCode) = apkUpdateManager.getCurrentAppVersion()
         return SignalingEnvelope(
             type = "HOST_STATUS",
             deviceId = s.deviceId,
             deviceName = Build.MODEL ?: "Actual Phone",
+            appVersionName = vName,
+            appVersionCode = vCode,
             simReady = s.simReady,
             simCarrier = s.simCarrier,
             simSlots = s.simSlots,
@@ -1866,6 +1873,8 @@ class GatewayForegroundService : Service() {
         audioBridge.stopBridge()
         mirrorSubscribers.clear()
         runCatching { screenMirrorManager.shutdown() }
+        runCatching { apkUpdateManager.cancel() }
+        apkUploadOwner = null
         udpTxRunning = false
         udpTxThread?.interrupt()
         udpTxThread = null
@@ -1901,6 +1910,53 @@ class GatewayForegroundService : Service() {
         override fun onWebsocketPong(conn: WebSocket, f: Framedata) {
             super.onWebsocketPong(conn, f)
             clientLastSeenMs[conn] = System.currentTimeMillis()
+        }
+
+        override fun onMessage(conn: WebSocket, blob: ByteBuffer) {
+            clientLastSeenMs[conn] = System.currentTimeMillis()
+            if (!authenticatedClients.containsKey(conn)) return
+            if (apkUploadOwner !== conn) return
+            val len = blob.remaining()
+            if (len < 8) return
+            val bytes = ByteArray(len)
+            blob.get(bytes)
+            // Binary upload header: "TA" (0x54, 0x41), version 1, reserved 0, chunkIndex (4B BE)
+            if (bytes[0] != 0x54.toByte() || bytes[1] != 0x41.toByte() || bytes[2] != 1.toByte()) {
+                return
+            }
+            val chunkIndex = ((bytes[4].toInt() and 0xFF) shl 24) or
+                ((bytes[5].toInt() and 0xFF) shl 16) or
+                ((bytes[6].toInt() and 0xFF) shl 8) or
+                (bytes[7].toInt() and 0xFF)
+            val result = apkUpdateManager.appendChunk(chunkIndex, bytes, 8, bytes.size - 8)
+            result.onSuccess { (received, total) ->
+                if (chunkIndex % 4 == 0 || received >= total) {
+                    val progress = if (total > 0L) received.toDouble() / total.toDouble() else 1.0
+                    safeSend(
+                        conn,
+                        TrrnJson.encode(
+                            SignalingEnvelope(
+                                type = "APK_INSTALL_STATUS",
+                                success = true,
+                                apkProgress = progress,
+                                message = "Receiving APK (${(progress * 100).toInt().coerceIn(0, 100)}%)..."
+                            )
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                apkUploadOwner = null
+                safeSend(
+                    conn,
+                    TrrnJson.encode(
+                        SignalingEnvelope(
+                            type = "APK_INSTALL_STATUS",
+                            success = false,
+                            message = err.message ?: "APK upload chunk failed."
+                        )
+                    )
+                )
+            }
         }
 
         override fun onMessage(conn: WebSocket, message: String) {
@@ -2479,6 +2535,132 @@ class GatewayForegroundService : Service() {
                     val txt = env.inputText ?: return
                     screenMirrorManager.dispatchText(txt)
                 }
+                "APK_UPLOAD_START" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val reqId = env.requestId ?: UUID.randomUUID().toString()
+                    val fileName = env.apkFileName ?: "update.apk"
+                    val size = env.apkSizeBytes ?: 0L
+                    val sha = env.apkSha256
+                    apkUpdateManager.beginUpload(reqId, fileName, size, sha).onSuccess {
+                        apkUploadOwner = conn
+                        safeSend(
+                            conn,
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "APK_INSTALL_STATUS",
+                                    requestId = reqId,
+                                    success = true,
+                                    apkProgress = 0.0,
+                                    message = "Ready for upload..."
+                                )
+                            )
+                        )
+                    }.onFailure { err ->
+                        apkUploadOwner = null
+                        safeSend(
+                            conn,
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "APK_INSTALL_STATUS",
+                                    requestId = reqId,
+                                    success = false,
+                                    message = err.message ?: "Could not start APK upload."
+                                )
+                            )
+                        )
+                    }
+                }
+                "APK_UPLOAD_FINISH" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val reqId = env.requestId.orEmpty()
+                    serviceScope.launch(Dispatchers.IO) {
+                        apkUploadOwner = null
+                        apkUpdateManager.finishAndInspect(reqId).onSuccess { info ->
+                            appendLog("Staged Phone APK update v${info.versionName} (${info.versionCode}), awaiting iPhone confirm.")
+                            safeSend(
+                                conn,
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "APK_UPDATE_READY",
+                                        requestId = info.requestId,
+                                        success = true,
+                                        apkFileName = info.fileName,
+                                        apkPackageName = info.packageName,
+                                        appVersionName = info.versionName,
+                                        appVersionCode = info.versionCode,
+                                        apkSizeBytes = info.apkSizeBytes,
+                                        apkSha256 = info.sha256,
+                                        message = "Verified ${info.packageName} v${info.versionName} (Build ${info.versionCode}). Tap Install to update."
+                                    )
+                                )
+                            )
+                        }.onFailure { err ->
+                            appendLog("Rejected APK upload: ${err.message}")
+                            safeSend(
+                                conn,
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "APK_INSTALL_STATUS",
+                                        requestId = reqId,
+                                        success = false,
+                                        message = err.message ?: "Invalid APK update package."
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
+                "APK_UPDATE_INSTALL" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val reqId = env.requestId.orEmpty()
+                    serviceScope.launch(Dispatchers.IO) {
+                        apkUpdateManager.installStagedApk(reqId).onSuccess { info ->
+                            appendLog("Installing Phone update v${info.versionName} (${info.versionCode}) silently via root...")
+                            safeSend(
+                                conn,
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "APK_INSTALL_STATUS",
+                                        requestId = reqId,
+                                        success = true,
+                                        appVersionName = info.versionName,
+                                        appVersionCode = info.versionCode,
+                                        message = "Installing Phone v${info.versionName} via root... Android will briefly restart and reconnect automatically."
+                                    )
+                                )
+                            )
+                        }.onFailure { err ->
+                            appendLog("APK update install failed: ${err.message}")
+                            safeSend(
+                                conn,
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "APK_INSTALL_STATUS",
+                                        requestId = reqId,
+                                        success = false,
+                                        message = err.message ?: "Could not start APK install."
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
+                "APK_UPDATE_CANCEL" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    apkUploadOwner = null
+                    apkUpdateManager.cancel()
+                    safeSend(
+                        conn,
+                        TrrnJson.encode(
+                            SignalingEnvelope(
+                                type = "APK_INSTALL_STATUS",
+                                requestId = env.requestId,
+                                success = true,
+                                message = "Staged APK update discarded."
+                            )
+                        )
+                    )
+                }
                 "RECORD_START" -> {
                     if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
                     val entry = callRecorder.start(
@@ -2601,6 +2783,10 @@ class GatewayForegroundService : Service() {
             clientSyncJobs.remove(conn)?.cancel()
             mirrorSubscribers.remove(conn)
             stopMirrorIfNoSubscribers()
+            if (apkUploadOwner === conn) {
+                apkUploadOwner = null
+                apkUpdateManager.cancel()
+            }
             val wasPresent = authenticatedClients.remove(conn) != null
             pendingRoles.remove(conn)
             clientRoles.remove(conn)
@@ -2616,6 +2802,10 @@ class GatewayForegroundService : Service() {
                 clientSyncJobs.remove(conn)?.cancel()
                 mirrorSubscribers.remove(conn)
                 stopMirrorIfNoSubscribers()
+                if (apkUploadOwner === conn) {
+                    apkUploadOwner = null
+                    apkUpdateManager.cancel()
+                }
                 val wasPresent = authenticatedClients.remove(conn) != null
                 pendingRoles.remove(conn)
                 clientRoles.remove(conn)
