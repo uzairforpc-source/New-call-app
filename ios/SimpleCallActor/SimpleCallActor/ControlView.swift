@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct IosControlView: View {
     @ObservedObject var client: ActorClient
@@ -6,6 +7,8 @@ struct IosControlView: View {
     @State private var confirmWifiOff = false
     @State private var confirmAirplaneOn = false
     @State private var syncNote: String? = nil
+    @State private var showMirrorPrecautions = false
+    @State private var showScreenMirror = false
 
     private let accentGreen = Color(red: 0.20, green: 0.78, blue: 0.35)
 
@@ -211,7 +214,7 @@ struct IosControlView: View {
                     .padding(.vertical, 2)
                 }
 
-                // Sync Section at the bottom (as requested)
+                // Sync Section
                 Section(header: Text("Sync"), footer: Text("Refresh all messages, contacts, call history, and Android control status from your paired phone.")) {
                     Button {
                         CallHaptics.controlTap()
@@ -271,6 +274,37 @@ struct IosControlView: View {
                             .foregroundColor(.secondary)
                     }
                 }
+
+                // Screen Mirror & Remote Control (last section, with precautions)
+                Section(
+                    header: Text("Screen Mirror & Control"),
+                    footer: Text("Precautions: Streams Android live over your local Wi-Fi/Hotspot. Chats, OTPs, and banking apps appear on this iPhone; remote touches directly operate your Android device and continuous streaming uses extra battery.")
+                ) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Precautions Before Starting", systemImage: "exclamationmark.shield.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.orange)
+                        Text("• Keep both phones on a private Wi-Fi/Hotspot.\n• Use Touch Lock inside the viewer to prevent accidental taps.\n• Stop mirroring when done to save Android battery.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+
+                    Button {
+                        CallHaptics.controlTap()
+                        showMirrorPrecautions = true
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("Live Screen Mirror & Control", systemImage: "rectangle.inset.filled.and.person.filled")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accentGreen)
+                    .disabled(!isConnected)
+                }
             }
             .navigationTitle("Control")
             .onAppear {
@@ -294,6 +328,18 @@ struct IosControlView: View {
                 }
             } message: {
                 Text("This turns off cellular, Wi-Fi, and Hotspot on your Android phone and will disconnect this app.")
+            }
+            .alert("Screen Mirror Precautions", isPresented: $showMirrorPrecautions) {
+                Button("Cancel", role: .cancel) {}
+                Button("I Understand — Start Mirror") {
+                    client.startScreenMirror(quality: client.mirrorQuality)
+                    showScreenMirror = true
+                }
+            } message: {
+                Text("1. Everything on your Android screen (chats, OTPs, banking apps) will be visible on this iPhone.\n2. Every tap or swipe directly controls your Android phone—you can pause touches anytime with Touch Lock.\n3. Live streaming uses extra Android battery; tap Stop when finished.")
+            }
+            .fullScreenCover(isPresented: $showScreenMirror) {
+                IosScreenMirrorSheet(client: client, isPresented: $showScreenMirror)
             }
         }
     }
@@ -320,5 +366,327 @@ struct IosControlView: View {
         let f = DateFormatter()
         f.timeStyle = .short
         return f.string(from: Date())
+    }
+}
+
+struct IosScreenMirrorSheet: View {
+    @ObservedObject var client: ActorClient
+    @Binding var isPresented: Bool
+
+    @State private var touchLocked = false
+    @State private var showTextPrompt = false
+    @State private var textToSend = ""
+    @State private var dragStartNorm: CGPoint? = nil
+    @State private var dragStartTime: Date? = nil
+    @State private var touchIndicator: CGPoint? = nil
+    @State private var indicatorHideTask: Task<Void, Never>? = nil
+
+    private let accentGreen = Color(red: 0.20, green: 0.78, blue: 0.35)
+
+    private var aspectRatio: CGFloat {
+        let w = client.mirrorResolution.width
+        let h = client.mirrorResolution.height
+        guard w > 0, h > 0 else { return 1080.0 / 2400.0 }
+        return w / h
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Top Control HUD
+            HStack(spacing: 10) {
+                Button {
+                    client.stopScreenMirror()
+                    isPresented = false
+                } label: {
+                    Label("Stop", systemImage: "xmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.red.opacity(0.85))
+                        .clipShape(Capsule())
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(client.peerDeviceName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if client.mirrorFps > 0.2 {
+                        Text("\(Int(client.mirrorResolution.width))×\(Int(client.mirrorResolution.height)) · \(String(format: "%.0f", client.mirrorFps)) fps")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.white.opacity(0.72))
+                    } else {
+                        Text(client.mirrorStatusMessage ?? "Connecting live view...")
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.72))
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                Menu {
+                    Button {
+                        client.setScreenMirrorQuality("smooth")
+                    } label: {
+                        Label("Smooth (High)", systemImage: client.mirrorQuality == "smooth" ? "checkmark" : "sparkles")
+                    }
+                    Button {
+                        client.setScreenMirrorQuality("balanced")
+                    } label: {
+                        Label("Balanced", systemImage: client.mirrorQuality == "balanced" ? "checkmark" : "gauge.medium")
+                    }
+                    Button {
+                        client.setScreenMirrorQuality("saver")
+                    } label: {
+                        Label("Battery Saver", systemImage: client.mirrorQuality == "saver" ? "checkmark" : "battery.100")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "slider.horizontal.3")
+                        Text(qualityShortLabel)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.16))
+                    .clipShape(Capsule())
+                }
+
+                Button {
+                    CallHaptics.controlTap()
+                    touchLocked.toggle()
+                } label: {
+                    Image(systemName: touchLocked ? "lock.fill" : "hand.tap.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(touchLocked ? .black : .white)
+                        .padding(8)
+                        .background(touchLocked ? Color.orange : accentGreen.opacity(0.85))
+                        .clipShape(Circle())
+                }
+                .accessibilityLabel(touchLocked ? "Unlock remote touch" : "Lock remote touch")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.92))
+
+            if touchLocked {
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.fill")
+                        .font(.caption2)
+                    Text("Touch Locked (View Only) — tap the lock button to resume control")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundColor(.black)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(Color.orange)
+            }
+
+            // Live Android Screen Canvas
+            GeometryReader { geo in
+                let fit = fittedFrame(in: geo.size, aspect: aspectRatio)
+                ZStack {
+                    Color(white: 0.06)
+
+                    if let frameImage = client.mirrorFrame {
+                        ZStack(alignment: .topLeading) {
+                            Image(uiImage: frameImage)
+                                .resizable()
+                                .interpolation(.medium)
+                                .frame(width: fit.width, height: fit.height)
+                                .cornerRadius(12)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                                )
+
+                            if let pt = touchIndicator {
+                                Circle()
+                                    .fill(accentGreen.opacity(0.45))
+                                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                                    .frame(width: 28, height: 28)
+                                    .position(x: pt.x * fit.width, y: pt.y * fit.height)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(width: fit.width, height: fit.height)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                                .onChanged { value in
+                                    guard !touchLocked else { return }
+                                    let norm = CGPoint(
+                                        x: max(0, min(1, value.location.x / max(1, fit.width))),
+                                        y: max(0, min(1, value.location.y / max(1, fit.height)))
+                                    )
+                                    if dragStartNorm == nil {
+                                        dragStartNorm = norm
+                                        dragStartTime = Date()
+                                    }
+                                    touchIndicator = norm
+                                }
+                                .onEnded { value in
+                                    guard !touchLocked else {
+                                        dragStartNorm = nil
+                                        dragStartTime = nil
+                                        return
+                                    }
+                                    let startNorm = dragStartNorm ?? CGPoint(
+                                        x: max(0, min(1, value.startLocation.x / max(1, fit.width))),
+                                        y: max(0, min(1, value.startLocation.y / max(1, fit.height)))
+                                    )
+                                    let endNorm = CGPoint(
+                                        x: max(0, min(1, value.location.x / max(1, fit.width))),
+                                        y: max(0, min(1, value.location.y / max(1, fit.height)))
+                                    )
+                                    let dx = value.location.x - value.startLocation.x
+                                    let dy = value.location.y - value.startLocation.y
+                                    let dist = hypot(dx, dy)
+                                    let elapsedMs = Int((Date().timeIntervalSince(dragStartTime ?? Date())) * 1000.0)
+
+                                    dragStartNorm = nil
+                                    dragStartTime = nil
+                                    touchIndicator = endNorm
+                                    scheduleIndicatorHide()
+
+                                    CallHaptics.controlTap()
+                                    if dist < 12 {
+                                        if elapsedMs >= 450 {
+                                            client.sendScreenTouch(action: "long_press", start: endNorm, durationMs: min(1200, elapsedMs))
+                                        } else {
+                                            client.sendScreenTouch(action: "tap", start: endNorm)
+                                        }
+                                    } else {
+                                        let swipeDur = max(120, min(900, elapsedMs))
+                                        client.sendScreenTouch(action: "swipe", start: startNorm, end: endNorm, durationMs: swipeDur)
+                                    }
+                                }
+                        )
+                    } else {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(1.2)
+                            Text(client.mirrorStatusMessage ?? "Starting Android screen mirror...")
+                                .font(.subheadline)
+                                .foregroundColor(.white.opacity(0.8))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            // Android Hardware & Navigation Bar
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    mirrorNavButton("Back", icon: "chevron.backward") {
+                        client.sendScreenKey("back")
+                    }
+                    mirrorNavButton("Home", icon: "circle") {
+                        client.sendScreenKey("home")
+                    }
+                    mirrorNavButton("Recents", icon: "square.on.square") {
+                        client.sendScreenKey("recents")
+                    }
+                    mirrorNavButton("Type", icon: "keyboard") {
+                        textToSend = ""
+                        showTextPrompt = true
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    mirrorNavButton("Wake", icon: "sun.max") {
+                        client.sendScreenKey("wake")
+                    }
+                    mirrorNavButton("Lock", icon: "lock") {
+                        client.sendScreenKey("lock")
+                    }
+                    mirrorNavButton("Vol -", icon: "speaker.wave.1") {
+                        client.sendScreenKey("vol_down")
+                    }
+                    mirrorNavButton("Vol +", icon: "speaker.wave.3") {
+                        client.sendScreenKey("vol_up")
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.94))
+        }
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onDisappear {
+            indicatorHideTask?.cancel()
+            client.stopScreenMirror()
+        }
+        .alert("Type Text on Android", isPresented: $showTextPrompt) {
+            TextField("Enter text to send", text: $textToSend)
+                .autocorrectionDisabled(true)
+            Button("Cancel", role: .cancel) {}
+            Button("Send") {
+                client.sendScreenText(textToSend)
+            }
+        } message: {
+            Text("Tap an input field on the mirrored Android screen first, then send your text.")
+        }
+    }
+
+    private var qualityShortLabel: String {
+        switch client.mirrorQuality {
+        case "smooth": return "Smooth"
+        case "saver": return "Saver"
+        default: return "Balanced"
+        }
+    }
+
+    private func fittedFrame(in container: CGSize, aspect: CGFloat) -> CGSize {
+        let padW = max(120, container.width - 16)
+        let padH = max(160, container.height - 16)
+        let containerAspect = padW / padH
+        if containerAspect > aspect {
+            let h = padH
+            return CGSize(width: h * aspect, height: h)
+        } else {
+            let w = padW
+            return CGSize(width: w, height: w / max(0.2, aspect))
+        }
+    }
+
+    private func scheduleIndicatorHide() {
+        indicatorHideTask?.cancel()
+        indicatorHideTask = Task {
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                touchIndicator = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mirrorNavButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundColor(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(Color.white.opacity(0.14))
+            .cornerRadius(10)
+        }
+        .buttonStyle(.plain)
+        .disabled(touchLocked && title == "Type")
     }
 }

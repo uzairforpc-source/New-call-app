@@ -237,7 +237,19 @@ data class SignalingEnvelope(
     val batteryCharging: Boolean? = null,
     val screenOn: Boolean? = null,
     val controlAction: String? = null,
-    val controlValue: String? = null
+    val controlValue: String? = null,
+    val screenQuality: String? = null, // "smooth", "balanced", "saver"
+    val mirrorActive: Boolean? = null,
+    val screenWidth: Int? = null,
+    val screenHeight: Int? = null,
+    val touchAction: String? = null, // "tap", "swipe", "long_press"
+    val touchX: Double? = null,
+    val touchY: Double? = null,
+    val touchEndX: Double? = null,
+    val touchEndY: Double? = null,
+    val touchDurationMs: Int? = null,
+    val keyAction: String? = null,
+    val inputText: String? = null
 )
 
 @Serializable

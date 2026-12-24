@@ -167,6 +167,8 @@ class GatewayForegroundService : Service() {
     private val clientRoles = ConcurrentHashMap<WebSocket, String>()
     private val clientLastSeenMs = ConcurrentHashMap<WebSocket, Long>()
     private val clientSyncJobs = ConcurrentHashMap<WebSocket, Job>()
+    private val mirrorSubscribers = ConcurrentHashMap.newKeySet<WebSocket>()
+    private lateinit var screenMirrorManager: ScreenMirrorManager
     private var clientWatchdogJob: Job? = null
     @Volatile private var lastTerminalUdpAddress: InetSocketAddress? = null
     private val udpSequence = AtomicInteger(0)
@@ -207,6 +209,7 @@ class GatewayForegroundService : Service() {
         virtualAudioRouter = VirtualAudioRouter(this) { msg -> appendLog(msg) }
         virtualAudioRouter.setTestMode(prefs.getSpeakerLeakTestMode())
         callRecorder = CallRecorder(this)
+        screenMirrorManager = ScreenMirrorManager(this)
         audioBridge.onDownlinkTap = { frame -> callRecorder.onDownlinkFrame(frame) }
         audioBridge.onUplinkTap = { frame -> callRecorder.onUplinkFrame(frame) }
         TelecomStateRegistry.onWaitingCallChanged = { wNum, wReqId ->
@@ -909,12 +912,14 @@ class GatewayForegroundService : Service() {
                         appendLog("Client connection timed out — closing stale socket.")
                         runCatching { deadWs.close() }
                         clientSyncJobs.remove(deadWs)?.cancel()
+                        mirrorSubscribers.remove(deadWs)
                         authenticatedClients.remove(deadWs)
                         pendingRoles.remove(deadWs)
                         clientRoles.remove(deadWs)
                         clientLastSeenMs.remove(deadWs)
                     }
                     if (stale.isNotEmpty()) {
+                        stopMirrorIfNoSubscribers()
                         handleAllClientsLostIfEmpty()
                     }
                 }
@@ -1859,6 +1864,8 @@ class GatewayForegroundService : Service() {
         runCatching { smsObserver?.let { contentResolver.unregisterContentObserver(it) } }
         runCatching { callLogObserver?.let { contentResolver.unregisterContentObserver(it) } }
         audioBridge.stopBridge()
+        mirrorSubscribers.clear()
+        runCatching { screenMirrorManager.shutdown() }
         udpTxRunning = false
         udpTxThread?.interrupt()
         udpTxThread = null
@@ -2364,6 +2371,114 @@ class GatewayForegroundService : Service() {
                         broadcastSignaling(buildDeviceStateEnvelope(snap, reqId, ok))
                     }
                 }
+                "SCREEN_MIRROR_START" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val q = env.screenQuality ?: "balanced"
+                    mirrorSubscribers.add(conn)
+                    screenMirrorManager.start(
+                        qualityRaw = q,
+                        onFrame = { packet, _, _, _ ->
+                            if (mirrorSubscribers.isEmpty()) {
+                                screenMirrorManager.stop()
+                                return@start
+                            }
+                            mirrorSubscribers.forEach { sub ->
+                                if (sub.isOpen) {
+                                    runCatching { sub.send(packet) }
+                                } else {
+                                    mirrorSubscribers.remove(sub)
+                                }
+                            }
+                            if (mirrorSubscribers.isEmpty()) {
+                                screenMirrorManager.stop()
+                            }
+                        },
+                        onStateChanged = { active, w, h, msg ->
+                            val stateEnv = SignalingEnvelope(
+                                type = "SCREEN_MIRROR_STATE",
+                                deviceId = _state.value.deviceId,
+                                mirrorActive = active,
+                                screenQuality = screenMirrorManager.currentQuality.id,
+                                screenWidth = w,
+                                screenHeight = h,
+                                message = msg,
+                                timestamp = System.currentTimeMillis()
+                            )
+                            val payload = TrrnJson.encode(stateEnv)
+                            mirrorSubscribers.forEach { sub -> safeSend(sub, payload) }
+                            if (!active && !msg.isNullOrBlank()) {
+                                safeSend(conn, payload)
+                            }
+                        }
+                    )
+                    appendLog("Live Android screen mirror started ($q).")
+                }
+                "SCREEN_MIRROR_STOP" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    mirrorSubscribers.remove(conn)
+                    stopMirrorIfNoSubscribers()
+                    val (w, h) = screenMirrorManager.currentScreenSize
+                    safeSend(
+                        conn,
+                        TrrnJson.encode(
+                            SignalingEnvelope(
+                                type = "SCREEN_MIRROR_STATE",
+                                deviceId = _state.value.deviceId,
+                                mirrorActive = screenMirrorManager.isRunning,
+                                screenQuality = screenMirrorManager.currentQuality.id,
+                                screenWidth = w,
+                                screenHeight = h,
+                                message = "Screen mirror stopped.",
+                                timestamp = System.currentTimeMillis()
+                            )
+                        )
+                    )
+                    appendLog("Live Android screen mirror stopped.")
+                }
+                "SCREEN_MIRROR_QUALITY" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val q = env.screenQuality ?: "balanced"
+                    screenMirrorManager.setQuality(q)
+                    val (w, h) = screenMirrorManager.currentScreenSize
+                    safeSend(
+                        conn,
+                        TrrnJson.encode(
+                            SignalingEnvelope(
+                                type = "SCREEN_MIRROR_STATE",
+                                deviceId = _state.value.deviceId,
+                                mirrorActive = screenMirrorManager.isRunning,
+                                screenQuality = screenMirrorManager.currentQuality.id,
+                                screenWidth = w,
+                                screenHeight = h,
+                                message = "Quality set to ${screenMirrorManager.currentQuality.id}.",
+                                timestamp = System.currentTimeMillis()
+                            )
+                        )
+                    )
+                }
+                "SCREEN_TOUCH" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val x = env.touchX ?: return
+                    val y = env.touchY ?: return
+                    screenMirrorManager.dispatchTouch(
+                        action = env.touchAction ?: "tap",
+                        normX = x,
+                        normY = y,
+                        normEndX = env.touchEndX,
+                        normEndY = env.touchEndY,
+                        durationMs = env.touchDurationMs
+                    )
+                }
+                "SCREEN_KEY" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val key = env.keyAction ?: return
+                    screenMirrorManager.dispatchKey(key)
+                }
+                "SCREEN_TEXT" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val txt = env.inputText ?: return
+                    screenMirrorManager.dispatchText(txt)
+                }
                 "RECORD_START" -> {
                     if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
                     val entry = callRecorder.start(
@@ -2484,6 +2599,8 @@ class GatewayForegroundService : Service() {
 
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
             clientSyncJobs.remove(conn)?.cancel()
+            mirrorSubscribers.remove(conn)
+            stopMirrorIfNoSubscribers()
             val wasPresent = authenticatedClients.remove(conn) != null
             pendingRoles.remove(conn)
             clientRoles.remove(conn)
@@ -2497,6 +2614,8 @@ class GatewayForegroundService : Service() {
             appendLog("Connection notice: ${ex.message}")
             if (conn != null && !conn.isOpen) {
                 clientSyncJobs.remove(conn)?.cancel()
+                mirrorSubscribers.remove(conn)
+                stopMirrorIfNoSubscribers()
                 val wasPresent = authenticatedClients.remove(conn) != null
                 pendingRoles.remove(conn)
                 clientRoles.remove(conn)
@@ -2536,6 +2655,12 @@ class GatewayForegroundService : Service() {
             screenOn = snap.screenOn,
             timestamp = System.currentTimeMillis()
         )
+    }
+
+    private fun stopMirrorIfNoSubscribers() {
+        if (mirrorSubscribers.isEmpty() && ::screenMirrorManager.isInitialized && screenMirrorManager.isRunning) {
+            screenMirrorManager.stop()
+        }
     }
 
     companion object {

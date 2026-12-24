@@ -1,5 +1,7 @@
 import Foundation
 import CryptoKit
+import SwiftUI
+import UniformTypeIdentifiers
 #if canImport(Copus)
 import Copus
 #endif
@@ -15,6 +17,7 @@ enum ActorConstants {
     static let samplesPerFrame: Int = 320
     static let pcmBytesPerFrame: Int = 640
     static let udpMagic: UInt16 = 0x5452 // "TR"
+    static let screenMagic: UInt16 = 0x5453 // "TS"
     static let udpHeaderSize: Int = 12
     static let gcmNonceSize: Int = 12
     static let gcmTagSize: Int = 16
@@ -98,6 +101,28 @@ struct SavedPeerConfig: Codable, Equatable {
     var deviceName: String
     var authToken: String
     var knownAddresses: [String]
+}
+
+struct PeerConfigDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+
+    var text: String
+
+    init(text: String = "") {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents,
+              let str = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.text = str
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
 }
 
 struct DetectedOtp: Identifiable, Equatable {
@@ -305,6 +330,18 @@ struct SignalingEnvelope: Codable {
     var screenOn: Bool? = nil
     var controlAction: String? = nil
     var controlValue: String? = nil
+    var screenQuality: String? = nil
+    var mirrorActive: Bool? = nil
+    var screenWidth: Int? = nil
+    var screenHeight: Int? = nil
+    var touchAction: String? = nil
+    var touchX: Double? = nil
+    var touchY: Double? = nil
+    var touchEndX: Double? = nil
+    var touchEndY: Double? = nil
+    var touchDurationMs: Int? = nil
+    var keyAction: String? = nil
+    var inputText: String? = nil
 }
 
 struct RemoteDeviceState: Equatable {

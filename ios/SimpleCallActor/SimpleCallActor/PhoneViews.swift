@@ -616,6 +616,7 @@ struct IosPairingScreen: View {
     @ObservedObject var client: ActorClient
     @State private var passcode = ""
     @State private var showManualIp = false
+    @State private var showConfigImporter = false
 
     var body: some View {
         NavigationStack {
@@ -696,6 +697,53 @@ struct IosPairingScreen: View {
                         .padding(.top, 8)
                     }
                     .font(.footnote)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("Reinstalled Phone App? Restore Connection", systemImage: "folder.badge.gearshape")
+                            .font(.subheadline.weight(.semibold))
+                        Text("If you saved a connection backup file before uninstalling, pick it once to reconnect automatically without a new passcode.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        Button {
+                            showConfigImporter = true
+                        } label: {
+                            Label("Restore from Backup File", systemImage: "square.and.arrow.down.on.square")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.20, green: 0.78, blue: 0.35))
+
+                        Button {
+                            let pasted = UIPasteboard.general.string ?? ""
+                            client.importPeerConfigJson(pasted)
+                        } label: {
+                            Label("Restore from Clipboard Text", systemImage: "doc.on.clipboard")
+                                .font(.caption.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(16)
+                    .background(Color(.systemBackground))
+                    .cornerRadius(16)
+                    .shadow(color: .black.opacity(0.04), radius: 6, y: 2)
+                    .fileImporter(
+                        isPresented: $showConfigImporter,
+                        allowedContentTypes: [.json],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        switch result {
+                        case .success(let urls):
+                            if let first = urls.first {
+                                _ = client.importPeerConfigFile(url: first)
+                            }
+                        case .failure(let error):
+                            client.errorBanner = "Could not open backup file: \(error.localizedDescription)"
+                        }
+                    }
                 }
                 .padding(24)
             }
@@ -2255,6 +2303,9 @@ private struct SwipeToReplySmsRow<Content: View>: View {
 struct IosSettingsView: View {
     @ObservedObject var client: ActorClient
     @State private var showRingtoneImporter: Bool = false
+    @State private var showConfigExporter: Bool = false
+    @State private var showConfigImporter: Bool = false
+    @State private var exportConfigDoc: PeerConfigDocument = PeerConfigDocument()
 
     var body: some View {
         NavigationStack {
@@ -2415,7 +2466,7 @@ struct IosSettingsView: View {
                     }
                 }
 
-                Section(header: Text("Remembered Device & Config"), footer: Text("Both phones automatically save every Wi-Fi and Hotspot address once connected for instant reconnection.")) {
+                Section(header: Text("Remembered Device & Config"), footer: Text("Saved automatically to iPhone Keychain. Save a backup file once to Files or iCloud Drive so uninstalling and reinstalling via SideStore never loses your connection.")) {
                     LabeledContent("Paired Device", value: client.peerDeviceName)
                     if !client.knownHostAddresses.isEmpty {
                         ForEach(client.knownHostAddresses, id: \.self) { addr in
@@ -2428,6 +2479,47 @@ struct IosSettingsView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
+
+                    Button {
+                        exportConfigDoc = PeerConfigDocument(text: client.exportPeerConfigJson())
+                        showConfigExporter = true
+                    } label: {
+                        Label("Save Backup File (Files / iCloud)", systemImage: "square.and.arrow.up.on.square")
+                    }
+                    .fileExporter(
+                        isPresented: $showConfigExporter,
+                        document: exportConfigDoc,
+                        contentType: .json,
+                        defaultFilename: "Phone-Connection-Backup.json"
+                    ) { result in
+                        switch result {
+                        case .success:
+                            client.configStatusMessage = "Backup file saved. Keep it in Files/iCloud to restore after reinstall."
+                        case .failure(let error):
+                            client.configStatusMessage = "Could not save backup file: \(error.localizedDescription)"
+                        }
+                    }
+
+                    Button {
+                        showConfigImporter = true
+                    } label: {
+                        Label("Restore Backup File", systemImage: "square.and.arrow.down.on.square")
+                    }
+                    .fileImporter(
+                        isPresented: $showConfigImporter,
+                        allowedContentTypes: [.json],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        switch result {
+                        case .success(let urls):
+                            if let first = urls.first {
+                                _ = client.importPeerConfigFile(url: first)
+                            }
+                        case .failure(let error):
+                            client.configStatusMessage = "Could not open backup file: \(error.localizedDescription)"
+                        }
+                    }
+
                     Button("Copy Saved Peer Config") {
                         UIPasteboard.general.string = client.exportPeerConfigJson()
                         client.configStatusMessage = "Copied config to clipboard."

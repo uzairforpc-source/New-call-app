@@ -6,7 +6,83 @@ import AVFoundation
 import AudioToolbox
 import UIKit
 import Contacts
+import Security
 import os
+
+private enum PeerConfigKeychain {
+    private static let service = "com.trrn.relay.actor.pairing"
+    private static let configAccount = "saved_peer_config"
+    private static let deviceIdAccount = "actor_device_id"
+
+    static func saveString(_ value: String, account: String) {
+        let data = Data(value.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecValueData as String: data
+        ]
+        SecItemAdd(addQuery as CFDictionary, nil)
+    }
+
+    static func loadString(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func delete(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    static func savePeerConfig(_ json: String) {
+        guard !json.isEmpty else { return }
+        saveString(json, account: configAccount)
+    }
+
+    static func loadPeerConfig() -> SavedPeerConfig? {
+        guard let raw = loadString(account: configAccount),
+              let data = raw.data(using: .utf8),
+              let cfg = try? JSONDecoder().decode(SavedPeerConfig.self, from: data),
+              !cfg.authToken.isEmpty else {
+            return nil
+        }
+        return cfg
+    }
+
+    static func clearPeerConfig() {
+        delete(account: configAccount)
+    }
+
+    static func saveDeviceId(_ id: String) {
+        guard !id.isEmpty else { return }
+        saveString(id, account: deviceIdAccount)
+    }
+
+    static func loadDeviceId() -> String? {
+        loadString(account: deviceIdAccount)
+    }
+}
 
 enum CallHaptics {
     static var isEnabled: Bool = true
@@ -110,6 +186,14 @@ final class ActorClient: ObservableObject {
     @Published var securityHardened: Bool = true
     @Published var remoteDeviceState: RemoteDeviceState = RemoteDeviceState()
     @Published var deviceControlBusy: Bool = false
+    @Published var mirrorFrame: UIImage? = nil
+    @Published var mirrorActive: Bool = false
+    @Published var mirrorQuality: String = "balanced"
+    @Published var mirrorResolution: CGSize = CGSize(width: 1080, height: 2400)
+    @Published var mirrorFps: Double = 0
+    @Published var mirrorStatusMessage: String? = nil
+    private var mirrorFrameTimestamps: [CFAbsoluteTime] = []
+    private var mirrorHighestDecodedSeq: UInt32 = 0
 
     var isInCall: Bool {
         callState == .dialing || callState == .ringing || callState == .active
@@ -234,18 +318,49 @@ final class ActorClient: ObservableObject {
     init() {
         if let existing = defaults.string(forKey: Keys.deviceId), !existing.isEmpty {
             self.deviceId = existing
+            PeerConfigKeychain.saveDeviceId(existing)
+        } else if let kcId = PeerConfigKeychain.loadDeviceId(), !kcId.isEmpty {
+            defaults.set(kcId, forKey: Keys.deviceId)
+            self.deviceId = kcId
         } else {
             let created = "ios-\(UUID().uuidString.prefix(8))"
             defaults.set(created, forKey: Keys.deviceId)
+            PeerConfigKeychain.saveDeviceId(created)
             self.deviceId = created
         }
 
-        self.isBound = defaults.bool(forKey: Keys.isBound)
-        self.discoveredHostIp = defaults.string(forKey: Keys.boundHostIp)
-        self.manualHostIp = self.discoveredHostIp ?? ""
-        self.knownHostAddresses = defaults.stringArray(forKey: Keys.knownAddresses) ?? []
-        self.peerDeviceId = defaults.string(forKey: Keys.peerDeviceId) ?? ""
-        self.peerDeviceName = defaults.string(forKey: Keys.peerDeviceName) ?? "Actual Phone"
+        var boundFlag = defaults.bool(forKey: Keys.isBound)
+        var savedToken = defaults.string(forKey: Keys.boundToken) ?? ""
+        var savedHost = defaults.string(forKey: Keys.boundHostIp)
+        var savedKnown = defaults.stringArray(forKey: Keys.knownAddresses) ?? []
+        var savedPeerId = defaults.string(forKey: Keys.peerDeviceId) ?? ""
+        var savedPeerName = defaults.string(forKey: Keys.peerDeviceName) ?? "Actual Phone"
+
+        // Automatically recover pairing from iOS Keychain if app was reinstalled cleanly
+        if (!boundFlag || savedToken.isEmpty), let kc = PeerConfigKeychain.loadPeerConfig() {
+            boundFlag = true
+            savedToken = kc.authToken
+            savedPeerId = kc.deviceId
+            savedPeerName = kc.deviceName.isEmpty ? "Actual Phone" : kc.deviceName
+            savedKnown = kc.knownAddresses
+            savedHost = savedKnown.first ?? savedHost
+            defaults.set(true, forKey: Keys.isBound)
+            defaults.set(savedToken, forKey: Keys.boundToken)
+            defaults.set(savedPeerId, forKey: Keys.peerDeviceId)
+            defaults.set(savedPeerName, forKey: Keys.peerDeviceName)
+            defaults.set(savedKnown, forKey: Keys.knownAddresses)
+            if let savedHost, !savedHost.isEmpty {
+                defaults.set(savedHost, forKey: Keys.boundHostIp)
+            }
+            self.configStatusMessage = "Restored pairing automatically from iPhone Keychain."
+        }
+
+        self.isBound = boundFlag
+        self.discoveredHostIp = savedHost
+        self.manualHostIp = savedHost ?? ""
+        self.knownHostAddresses = savedKnown
+        self.peerDeviceId = savedPeerId
+        self.peerDeviceName = savedPeerName
         self.selectedSimSlot = defaults.integer(forKey: Keys.simSlot)
         self.blockedNumbers = defaults.stringArray(forKey: Keys.blockedNumbers) ?? []
         if defaults.object(forKey: Keys.aecEnabled) != nil {
@@ -919,7 +1034,17 @@ final class ActorClient: ObservableObject {
         if capped != knownHostAddresses {
             knownHostAddresses = capped
             defaults.set(capped, forKey: Keys.knownAddresses)
+            persistPeerConfigToKeychain()
         }
+    }
+
+    func persistPeerConfigToKeychain() {
+        guard isBound, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty else { return }
+        let json = exportPeerConfigJson()
+        if !json.isEmpty {
+            PeerConfigKeychain.savePeerConfig(json)
+        }
+        PeerConfigKeychain.saveDeviceId(deviceId)
     }
 
     func exportPeerConfigJson() -> String {
@@ -938,11 +1063,28 @@ final class ActorClient: ObservableObject {
     }
 
     @discardableResult
+    func importPeerConfigFile(url: URL) -> Bool {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            configStatusMessage = "Could not read backup file."
+            errorBanner = "Could not read the selected backup file."
+            return false
+        }
+        return importPeerConfigJson(text)
+    }
+
+    @discardableResult
     func importPeerConfigJson(_ raw: String) -> Bool {
         guard let data = raw.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
               let cfg = try? JSONDecoder().decode(SavedPeerConfig.self, from: data),
               !cfg.authToken.isEmpty else {
-            configStatusMessage = "Invalid config text."
+            configStatusMessage = "Invalid backup config file."
+            errorBanner = "Selected backup file is not a valid Phone connection backup."
             return false
         }
         defaults.set(cfg.authToken, forKey: Keys.boundToken)
@@ -950,14 +1092,18 @@ final class ActorClient: ObservableObject {
         defaults.set(cfg.deviceId, forKey: Keys.peerDeviceId)
         defaults.set(cfg.deviceName, forKey: Keys.peerDeviceName)
         self.isBound = true
+        self.isManualUnpair = false
+        self.errorBanner = nil
         self.peerDeviceId = cfg.deviceId
-        self.peerDeviceName = cfg.deviceName
+        self.peerDeviceName = cfg.deviceName.isEmpty ? "Actual Phone" : cfg.deviceName
         self.rememberKnownAddresses(cfg.knownAddresses)
         if let firstIp = knownHostAddresses.first {
             self.discoveredHostIp = firstIp
+            self.manualHostIp = firstIp
             defaults.set(firstIp, forKey: Keys.boundHostIp)
         }
-        configStatusMessage = "Imported \(cfg.deviceName) (\(knownHostAddresses.count) saved addresses)."
+        persistPeerConfigToKeychain()
+        configStatusMessage = "Restored \(self.peerDeviceName) (\(knownHostAddresses.count) saved addresses)."
         startDiscovery()
         return true
     }
@@ -1161,7 +1307,7 @@ final class ActorClient: ObservableObject {
         guard connectionState == .connected else { return }
         sendEnvelope(
             SignalingEnvelope(
-                type = "REQUEST_DEVICE_STATE",
+                type: "REQUEST_DEVICE_STATE",
                 deviceId: deviceId,
                 requestId: UUID().uuidString
             )
@@ -1176,7 +1322,7 @@ final class ActorClient: ObservableObject {
         deviceControlBusy = true
         sendEnvelope(
             SignalingEnvelope(
-                type = "DEVICE_CONTROL",
+                type: "DEVICE_CONTROL",
                 deviceId: deviceId,
                 requestId: UUID().uuidString,
                 controlAction: action,
@@ -1195,6 +1341,140 @@ final class ActorClient: ObservableObject {
         syncCallLog()
         requestDeviceState()
         remoteDeviceState.lastStatusMessage = "Syncing contacts, messages, call log & device status..."
+    }
+
+    // MARK: - Live Android Screen Mirror & Remote Control
+
+    func startScreenMirror(quality: String? = nil) {
+        let q = quality ?? mirrorQuality
+        mirrorQuality = q
+        guard connectionState == .connected else {
+            mirrorStatusMessage = "Connect to your Android phone first."
+            return
+        }
+        mirrorHighestDecodedSeq = 0
+        mirrorFrameTimestamps.removeAll()
+        mirrorFps = 0
+        mirrorStatusMessage = "Starting Android screen stream..."
+        mirrorActive = true
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "SCREEN_MIRROR_START",
+                deviceId: deviceId,
+                requestId: UUID().uuidString,
+                screenQuality: q
+            )
+        )
+    }
+
+    func stopScreenMirror() {
+        mirrorActive = false
+        mirrorFps = 0
+        mirrorFrameTimestamps.removeAll()
+        mirrorStatusMessage = nil
+        guard connectionState == .connected else { return }
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "SCREEN_MIRROR_STOP",
+                deviceId: deviceId,
+                requestId: UUID().uuidString
+            )
+        )
+    }
+
+    func setScreenMirrorQuality(_ quality: String) {
+        mirrorQuality = quality
+        guard connectionState == .connected, mirrorActive else { return }
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "SCREEN_MIRROR_QUALITY",
+                deviceId: deviceId,
+                requestId: UUID().uuidString,
+                screenQuality: quality
+            )
+        )
+    }
+
+    func sendScreenTouch(
+        action: String,
+        start: CGPoint,
+        end: CGPoint? = nil,
+        durationMs: Int? = nil
+    ) {
+        guard connectionState == .connected else { return }
+        let cx = max(0.0, min(1.0, Double(start.x)))
+        let cy = max(0.0, min(1.0, Double(start.y)))
+        let ex = end.map { max(0.0, min(1.0, Double($0.x))) }
+        let ey = end.map { max(0.0, min(1.0, Double($0.y))) }
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "SCREEN_TOUCH",
+                deviceId: deviceId,
+                touchAction: action,
+                touchX: cx,
+                touchY: cy,
+                touchEndX: ex,
+                touchEndY: ey,
+                touchDurationMs: durationMs
+            )
+        )
+    }
+
+    func sendScreenKey(_ keyAction: String) {
+        guard connectionState == .connected else { return }
+        CallHaptics.controlTap()
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "SCREEN_KEY",
+                deviceId: deviceId,
+                keyAction: keyAction
+            )
+        )
+    }
+
+    func sendScreenText(_ text: String) {
+        guard connectionState == .connected, !text.isEmpty else { return }
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "SCREEN_TEXT",
+                deviceId: deviceId,
+                inputText: text
+            )
+        )
+    }
+
+    private func handleIncomingBinary(_ data: Data) {
+        guard data.count > 12,
+              data[0] == UInt8((ActorConstants.screenMagic >> 8) & 0xFF),
+              data[1] == UInt8(ActorConstants.screenMagic & 0xFF),
+              data[2] == 1 else {
+            return
+        }
+        let width = (Int(data[4]) << 8) | Int(data[5])
+        let height = (Int(data[6]) << 8) | Int(data[7])
+        let seq = (UInt32(data[8]) << 24) | (UInt32(data[9]) << 16) | (UInt32(data[10]) << 8) | UInt32(data[11])
+        let jpegData = data.subdata(in: 12..<data.count)
+
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let img = UIImage(data: jpegData) else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.mirrorActive else { return }
+                guard seq >= self.mirrorHighestDecodedSeq || self.mirrorHighestDecodedSeq - seq > 50 else { return }
+                self.mirrorHighestDecodedSeq = seq
+                self.mirrorFrame = img
+                if width > 0 && height > 0 {
+                    self.mirrorResolution = CGSize(width: width, height: height)
+                }
+                let now = CFAbsoluteTimeGetCurrent()
+                self.mirrorFrameTimestamps.append(now)
+                self.mirrorFrameTimestamps.removeAll { now - $0 > 1.5 }
+                if self.mirrorFrameTimestamps.count >= 2,
+                   let first = self.mirrorFrameTimestamps.first {
+                    let span = max(0.25, now - first)
+                    self.mirrorFps = Double(self.mirrorFrameTimestamps.count - 1) / span
+                }
+            }
+        }
     }
 
     func markMessagesRead() {
@@ -1916,8 +2196,13 @@ final class ActorClient: ObservableObject {
                 guard self.webSocketTask === task else { return }
                 switch result {
                 case .success(let message):
-                    if case let .string(text) = message {
+                    switch message {
+                    case .string(let text):
                         self.handleIncomingText(text, hostAddress: hostAddress)
+                    case .data(let binary):
+                        self.handleIncomingBinary(binary)
+                    @unknown default:
+                        break
                     }
                     self.receiveLoop(task: task, hostAddress: hostAddress)
                 case .failure:
@@ -1976,6 +2261,7 @@ final class ActorClient: ObservableObject {
             defaults.set(token, forKey: Keys.boundToken)
             isBound = true
             discoveredHostIp = hostAddress
+            persistPeerConfigToKeychain()
             reconnectAttempt = 0
             isSocketAlive = true
             lastServerResponseAt = Date()
@@ -2035,6 +2321,7 @@ final class ActorClient: ObservableObject {
             if let lip = env.localIp, !lip.isEmpty { discovered.append(lip) }
             if let active = activeHostAddress, !active.isEmpty { discovered.append(active) }
             rememberKnownAddresses(discovered)
+            persistPeerConfigToKeychain()
             if let slots = env.simSlots, !slots.isEmpty {
                 self.simSlots = slots
                 if !slots.contains(where: { $0.slotIndex == selectedSimSlot && $0.ready }),
@@ -2408,6 +2695,20 @@ final class ActorClient: ObservableObject {
             updated.lastUpdatedAt = Date()
             remoteDeviceState = updated
 
+        case "SCREEN_MIRROR_STATE":
+            if let active = env.mirrorActive {
+                mirrorActive = active
+            }
+            if let q = env.screenQuality, !q.isEmpty {
+                mirrorQuality = q
+            }
+            if let w = env.screenWidth, let h = env.screenHeight, w > 0, h > 0 {
+                mirrorResolution = CGSize(width: w, height: h)
+            }
+            if let msg = env.message {
+                mirrorStatusMessage = msg
+            }
+
         case "SMS_RECEIVED":
             let from = env.from ?? "Message"
             if isBlocked(from) { return }
@@ -2502,6 +2803,8 @@ final class ActorClient: ObservableObject {
             return
         }
         isSocketAlive = false
+        mirrorActive = false
+        mirrorFps = 0
         connectWatchdogTask?.cancel()
         connectWatchdogTask = nil
         lastServerResponseAt = .distantPast
@@ -3012,6 +3315,8 @@ final class ActorClient: ObservableObject {
 
     func unpairPhones() {
         isManualUnpair = true
+        mirrorActive = false
+        mirrorFrame = nil
         BackgroundKeepAlive.shared.setEnabled(false)
         callKit.reportCallEnded(reason: .remoteEnded)
         reconnectTask?.cancel()
@@ -3019,6 +3324,7 @@ final class ActorClient: ObservableObject {
         closeSocketOnly()
         defaults.set(false, forKey: Keys.isBound)
         defaults.removeObject(forKey: Keys.boundToken)
+        PeerConfigKeychain.clearPeerConfig()
         isBound = false
         activeSessionToken = nil
         errorBanner = nil
