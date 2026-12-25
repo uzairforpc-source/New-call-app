@@ -194,6 +194,12 @@ class GatewayAudioBridge(
                     runCatching { track.release() }
                     continue
                 }
+                val immediateRoute = runCatching { track.routedDevice?.type }.getOrNull()
+                if (immediateRoute != null && immediateRoute != AudioDeviceInfo.TYPE_TELEPHONY) {
+                    onDiagnostic("WARN: AudioTrack($usageLabel) routed immediately to type=$immediateRoute instead of TYPE_TELEPHONY — aborting candidate to block speaker burst.")
+                    runCatching { track.release() }
+                    continue
+                }
                 val musicVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
                 uplinkUsesVoiceStream = (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 onDiagnostic("Uplink AudioTrack ready: $usageLabel -> TYPE_TELEPHONY (id=${report.telephonyOutputDevice.id}, buf=${minTrackBuf}B, musicVol=$musicVol).")
@@ -204,7 +210,7 @@ class GatewayAudioBridge(
                 audioTrack = createdTrack
             } else {
                 uplinkUsesVoiceStream = false
-                onDiagnostic("WARN: Could not route any AudioTrack to TYPE_TELEPHONY — caller will not hear iPhone mic.")
+                onDiagnostic("WARN: Could not route any AudioTrack to TYPE_TELEPHONY (if AudioPolicy says 'modify phone state not allowed', install System Power Module v2.0.4 and reboot).")
             }
         } else {
             onDiagnostic("WARN: Skipping TYPE_TELEPHONY AudioTrack injection; HAL does not expose telephony output sink.")

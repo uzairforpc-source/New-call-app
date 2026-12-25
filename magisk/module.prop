@@ -1,6 +1,6 @@
 id=trrn_relay_gateway
 name=Simple Call System Power Module
-version=v2.0.3
-versionCode=29
+version=v2.0.4
+versionCode=30
 author=Simple Call
 description=Magisk/KernelSU/APatch systemless priv-app module granting Simple Call privileged call audio capture/routing, virtual 3.5mm headphone routing, auto-start on boot, and easy in-place APK updates without uninstall/reboot.

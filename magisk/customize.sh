@@ -1,7 +1,7 @@
 SKIPUNZIP=0
 
 ui_print "************************************************"
-ui_print "  Simple Call System Power Module (v2.0.3)      "
+ui_print "  Simple Call System Power Module (v2.0.4)      "
 ui_print "************************************************"
 ui_print "- Compatible with Magisk, KernelSU, and APatch"
 ui_print "- Installing Simple Call as /system/priv-app"

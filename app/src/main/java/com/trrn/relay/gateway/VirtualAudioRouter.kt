@@ -58,11 +58,9 @@ class VirtualAudioRouter(
     @Volatile private var savedMicMuteState: Boolean? = null
     @Volatile private var savedSpeakerphoneState: Boolean? = null
     @Volatile private var usedCommunicationDevice: Boolean = false
-    @Volatile private var forceCommApplied: Boolean = false
     @Volatile private var forceMediaApplied: Boolean = false
-    @Volatile private var forceRingApplied: Boolean = false
-    @Volatile private var forceNotifApplied: Boolean = false
     @Volatile private var detectedMixerTool: String? = null
+    @Volatile private var isBundledTrrnMixer: Boolean = false
     @Volatile private var mixerSupportsDashD: Boolean = false
     @Volatile private var currentSilenceIncomingRing: Boolean = false
     @Volatile private var currentEnableVirtualHeadphone: Boolean = true
@@ -74,6 +72,8 @@ class VirtualAudioRouter(
     @Volatile private var physicalMicParamsApplied: Boolean = false
     @Volatile private var lastMutedOutputCount: Int = 0
     @Volatile private var lastMutedMicCount: Int = 0
+    @Volatile private var lastVerifiedMutedCount: Int = 0
+    @Volatile private var lastRejectedControls: List<String> = emptyList()
     @Volatile private var lastUnmatchedHints: List<String> = emptyList()
     @Volatile private var vendorDiscoveryDone: Boolean = false
     @Volatile private var detectedSmartPaInfo: String = "Not scanned yet"
@@ -215,10 +215,9 @@ class VirtualAudioRouter(
         }
 
         if (enableVirtualHeadphone) {
-            if (setForceUse(FOR_COMMUNICATION, FORCE_HEADPHONES)) forceCommApplied = true
+            // Only FOR_MEDIA accepts FORCE_HEADPHONES on Android 14 (FOR_COMMUNICATION rejects it,
+            // and 2/5 are actually FOR_RECORD / FOR_HDMI_SYSTEM_AUDIO in AOSP AudioSystem).
             if (setForceUse(FOR_MEDIA, FORCE_HEADPHONES)) forceMediaApplied = true
-            if (setForceUse(FOR_RING, FORCE_HEADPHONES)) forceRingApplied = true
-            if (setForceUse(FOR_NOTIFICATION, FORCE_HEADPHONES)) forceNotifApplied = true
             trySelectWiredCommunicationDevice(am)
             TelecomStateRegistry.setWiredHeadsetRoute()
         }
@@ -300,7 +299,7 @@ class VirtualAudioRouter(
             muteAndroidMic
         )
         if (currentEnableVirtualHeadphone) {
-            if (setForceUse(FOR_COMMUNICATION, FORCE_HEADPHONES)) forceCommApplied = true
+            if (setForceUse(FOR_MEDIA, FORCE_HEADPHONES)) forceMediaApplied = true
             trySelectWiredCommunicationDevice(am)
             TelecomStateRegistry.setWiredHeadsetRoute()
         }
@@ -434,9 +433,7 @@ class VirtualAudioRouter(
                     }
                     if (enableVirtualHeadphone && (virtualPlugActive.get() || headsetBroadcastSent.get())) {
                         TelecomStateRegistry.setWiredHeadsetRoute()
-                        if (setForceUse(FOR_COMMUNICATION, FORCE_HEADPHONES)) forceCommApplied = true
-                        if (setForceUse(FOR_RING, FORCE_HEADPHONES)) forceRingApplied = true
-                        if (setForceUse(FOR_NOTIFICATION, FORCE_HEADPHONES)) forceNotifApplied = true
+                        if (setForceUse(FOR_MEDIA, FORCE_HEADPHONES)) forceMediaApplied = true
                         trySelectWiredCommunicationDevice(am)
                     }
                     setVoiceDeviceVolumesZero(
@@ -477,21 +474,9 @@ class VirtualAudioRouter(
         usedCommunicationDevice = false
 
         detachVirtualHeadphone(scope)
-        if (forceCommApplied) {
-            setForceUse(FOR_COMMUNICATION, FORCE_NONE)
-            forceCommApplied = false
-        }
         if (forceMediaApplied) {
             setForceUse(FOR_MEDIA, FORCE_NONE)
             forceMediaApplied = false
-        }
-        if (forceRingApplied) {
-            setForceUse(FOR_RING, FORCE_NONE)
-            forceRingApplied = false
-        }
-        if (forceNotifApplied) {
-            setForceUse(FOR_NOTIFICATION, FORCE_NONE)
-            forceNotifApplied = false
         }
 
         val savedVoice = savedVoiceCallVolume
@@ -847,18 +832,36 @@ class VirtualAudioRouter(
             }
 
             if (muteCmd.isNotEmpty() && engaged.get()) {
-                RootShell.exec(muteCmd.toString(), timeoutMs = 10_000L)
+                val execRes = RootShell.exec(muteCmd.toString(), timeoutMs = 10_000L)
+                if (isBundledTrrnMixer && execRes.output.isNotBlank()) {
+                    var okCount = 0
+                    val rejected = mutableListOf<String>()
+                    for (line in execRes.output.lines()) {
+                        val trimmed = line.trim()
+                        if (trimmed.startsWith("OK:")) {
+                            okCount++
+                        } else if (trimmed.startsWith("ERR:") || trimmed.startsWith("MISMATCH:")) {
+                            rejected.add(trimmed.take(72))
+                        }
+                    }
+                    lastVerifiedMutedCount = okCount
+                    lastRejectedControls = rejected.take(10)
+                    if (rejected.isNotEmpty() && logSummary) {
+                        onDiagnostic("Mixer rejected/reverted (${rejected.size}): ${rejected.take(3).joinToString(" | ")}")
+                    }
+                }
                 val outTotal = activeMixerOutputKeys.size
                 val micTotal = activeMixerMicKeys.size
                 val preview = (newlyMutedOut.take(5) + newlyMutedMic.take(5)).joinToString(", ")
                 val extra = (newlyMutedOut.size + newlyMutedMic.size) - (minOf(newlyMutedOut.size, 5) + minOf(newlyMutedMic.size, 5))
                 val suffix = if (extra > 0) " (+$extra more)" else ""
-                onDiagnostic("Muted +${newlyMutedOut.size} spk / +${newlyMutedMic.size} mic controls ($outTotal spk, $micTotal mic locked): $preview$suffix")
+                val verifyTag = if (isBundledTrrnMixer) " [verified=$lastVerifiedMutedCount, err=${lastRejectedControls.size}]" else ""
+                onDiagnostic("Muted +${newlyMutedOut.size} spk / +${newlyMutedMic.size} mic controls ($outTotal spk, $micTotal mic locked)$verifyTag: $preview$suffix")
                 lastRouteNote = "Hardware muted (${outTotal} spk, ${micTotal} mic) + virtual headset"
             } else if (logSummary) {
                 val outTotal = activeMixerOutputKeys.size
                 val micTotal = activeMixerMicKeys.size
-                val toolName = tool.substringAfterLast('/')
+                val toolName = if (isBundledTrrnMixer) "built-in ALSA ioctl" else tool.substringAfterLast('/')
                 onDiagnostic("Mixer check ($toolName, hw=${Build.MODEL}/${Build.HARDWARE}, cards=${cards.joinToString(",")}) — $outTotal spk / $micTotal mic locked silent.")
                 if ((outTotal == 0 || micTotal == 0) && candidateHints.isNotEmpty()) {
                     onDiagnostic("Unmatched mixer hints: ${candidateHints.take(12).joinToString(", ")}")
@@ -894,6 +897,7 @@ class VirtualAudioRouter(
         return buildString {
             append("Model: ${Build.MODEL} (${Build.HARDWARE})\n")
             append("Test Mode: ${currentTestMode.title}\n")
+            append("Mixer Tool: ${detectedMixerTool?.let { if (isBundledTrrnMixer) "built-in ALSA ($it)" else it } ?: "Not resolved yet"}\n")
             append("SmartPA Info: $detectedSmartPaInfo\n")
             append("Route: $lastRouteNote\n")
             append("Speaker mixers muted: ${activeMixerOutputKeys.size.coerceAtLeast(lastMutedOutputCount)}")
@@ -902,6 +906,12 @@ class VirtualAudioRouter(
             append("Mic mixers muted: ${activeMixerMicKeys.size.coerceAtLeast(lastMutedMicCount)}")
             if (micList.isNotEmpty()) append(" [$micList]")
             append("\n")
+            if (isBundledTrrnMixer) {
+                append("Verified writes: $lastVerifiedMutedCount, Rejected: ${lastRejectedControls.size}\n")
+                if (lastRejectedControls.isNotEmpty()) {
+                    append("Rejected details: ${lastRejectedControls.take(5).joinToString(" | ")}\n")
+                }
+            }
             if (vendorAutoDetectedControls.isNotEmpty()) {
                 append("Vendor discovered: ${vendorAutoDetectedControls.take(15).joinToString(", ")}\n")
             }
@@ -1144,11 +1154,11 @@ class VirtualAudioRouter(
                 echo "--- Kernel Audio / Codec / SmartPA Modules ---"
                 ls /sys/module 2>/dev/null | grep -iE 'aw|fs1|sia|tfa|tas|cs35|rt55|smartpa|mt6366|mt6789|mt6|snd_soc|afe|audio|codec|spk|rcv|amp|scp|adsp|ccci' | sort || true
                 echo "--- SmartPA / Audio Sysfs Nodes ---"
-                find /sys/class /sys/kernel/debug /sys/bus/i2c/devices -maxdepth 3 2>/dev/null | grep -iE 'smartpa|aw87|aw88|aw_pa|fs1|sia8|tfa98|tas25|cs35|rt55|audio|mt6366|mtk_spk|speaker|receiver' | head -n 200 || true
+                ls -d /sys/bus/i2c/devices/* /sys/class/sound/* 2>/dev/null | head -n 120 || true
                 echo "--- SmartPA / Audio Firmware Files ---"
-                ls -la /vendor/firmware /lib/firmware /vendor/etc/firmware 2>/dev/null | grep -iE 'aw|fs1|sia|tfa|tas|smartpa|spk|acf|cnt|audio|adsp|scp' | head -n 150 || true
+                ls -la /vendor/firmware /vendor/etc/firmware 2>/dev/null | grep -iE 'aw|fs1|fsm|sia|tfa|tas|smartpa|spk|acf|cnt|audio|adsp|scp' | head -n 100 || true
                 echo "--- Loaded Audio HAL Libraries ---"
-                ls -la /vendor/lib64/hw/audio*.so /vendor/lib/hw/audio*.so /vendor/lib64/*smartpa*.so /vendor/lib/*smartpa*.so /vendor/lib64/*aw*.so /vendor/lib64/libaudio*.so 2>/dev/null | head -n 150 || true
+                ls -la /vendor/lib64/hw/audio*.so /vendor/lib/hw/audio*.so /vendor/lib64/*smartpa*.so /vendor/lib64/*fsm*.so /vendor/lib64/*aw*.so /vendor/lib64/libaudio*.so 2>/dev/null | head -n 100 || true
                 echo "--- Active Magisk Modules ---"
                 for m in /data/adb/modules/*; do
                     [ -d "${'$'}m" ] || continue
@@ -1156,7 +1166,7 @@ class VirtualAudioRouter(
                     cat "${'$'}m/module.prop" 2>/dev/null || true
                 done
             """.trimIndent()
-            val hwRes = RootShell.exec(hwCmd, timeoutMs = 12_000L)
+            val hwRes = RootShell.exec(hwCmd, timeoutMs = 15_000L)
             sb.appendLine(hwRes.output.take(120_000))
         }
 
@@ -1309,11 +1319,30 @@ class VirtualAudioRouter(
 
     private fun resolveMixerTool(): String? {
         detectedMixerTool?.let { return it }
+        // 1. Prefer our bundled zero-dependency Linux ALSA ioctl helper (works even on ROMs
+        //    like Infinix X6833B Android 14 that omit tinymix and amixer completely).
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        if (!nativeDir.isNullOrBlank()) {
+            val bundled = java.io.File(nativeDir, "libtrrn_mixer.so")
+            if (bundled.exists()) {
+                val test = RootShell.exec("${shQuote(bundled.absolutePath)} -D 0 2>&1", timeoutMs = 6_000L)
+                if (test.ok && test.output.contains("Number of controls", ignoreCase = true)) {
+                    detectedMixerTool = bundled.absolutePath
+                    isBundledTrrnMixer = true
+                    mixerSupportsDashD = true
+                    return bundled.absolutePath
+                } else {
+                    onDiagnostic("Bundled ALSA helper check failed: ${test.output.take(160)}")
+                }
+            }
+        }
+        // 2. Fallback to system tinymix / amixer
         val probe = RootShell.exec(
             "for p in \"\$(command -v tinymix 2>/dev/null)\" /vendor/bin/tinymix /system/bin/tinymix /system/xbin/tinymix /product/bin/tinymix /odm/bin/tinymix \"\$(command -v amixer 2>/dev/null)\" /vendor/bin/amixer /system/bin/amixer; do [ -n \"\$p\" ] && [ -x \"\$p\" ] && echo \"\$p\" && break; done"
         )
         val found = probe.output.lines().firstOrNull { it.trim().startsWith("/") }?.trim() ?: return null
         detectedMixerTool = found
+        isBundledTrrnMixer = false
         if (!found.endsWith("amixer")) {
             // Avoid piping into `head` here because SIGPIPE can cause false non-zero exit codes
             val dTest = RootShell.exec("${shQuote(found)} -D 0 2>/dev/null", timeoutMs = 6_000L)
@@ -1464,27 +1493,32 @@ class VirtualAudioRouter(
                 current to target
             }
             "ENUM" -> {
-                val expanded = currentTestMode == SpeakerLeakTestMode.TEST_2_EXPANDED_MTK_MIXER
-                val rawTokens = valueSpec.split(Regex("""\s+""")).filter { it.isNotBlank() }
-                // Merge spaced dB tokens (e.g. "-6" "dB" -> "-6 dB") in Test 2
-                val tokens = if (expanded) {
-                    val merged = mutableListOf<String>()
-                    var i = 0
-                    while (i < rawTokens.size) {
-                        val curTok = rawTokens[i]
-                        val nextTok = rawTokens.getOrNull(i + 1)
-                        if (nextTok != null && nextTok.equals("db", true) && Regex("""^[>*\[]?[+-]?\d+(?:\.\d+)?$""").matches(curTok)) {
-                            merged.add("$curTok $nextTok")
-                            i += 2
-                        } else {
-                            merged.add(curTok)
-                            i++
-                        }
-                    }
-                    merged
+                val tokens = if (valueSpec.contains(" | ")) {
+                    valueSpec.split(Regex("""\s*\|\s*""")).map { it.trim() }.filter { it.isNotBlank() }
                 } else {
-                    rawTokens
+                    val expanded = currentTestMode == SpeakerLeakTestMode.TEST_2_EXPANDED_MTK_MIXER
+                    val rawTokens = valueSpec.split(Regex("""\s+""")).filter { it.isNotBlank() }
+                    // Merge spaced dB tokens (e.g. "-6" "dB" -> "-6 dB") in Test 2
+                    if (expanded) {
+                        val merged = mutableListOf<String>()
+                        var i = 0
+                        while (i < rawTokens.size) {
+                            val curTok = rawTokens[i]
+                            val nextTok = rawTokens.getOrNull(i + 1)
+                            if (nextTok != null && nextTok.equals("db", true) && Regex("""^[>*\[]?[+-]?\d+(?:\.\d+)?$""").matches(curTok)) {
+                                merged.add("$curTok $nextTok")
+                                i += 2
+                            } else {
+                                merged.add(curTok)
+                                i++
+                            }
+                        }
+                        merged
+                    } else {
+                        rawTokens
+                    }
                 }
+                val expanded = currentTestMode == SpeakerLeakTestMode.TEST_2_EXPANDED_MTK_MIXER
                 if (tokens.isEmpty()) return null
                 val selectedRaw = tokens.firstOrNull { it.startsWith(">") }
                     ?: if (expanded) {
@@ -1625,12 +1659,13 @@ class VirtualAudioRouter(
         } else {
             shQuote(value)
         }
+        val redirect = if (isBundledTrrnMixer && tool == detectedMixerTool) "2>&1" else "2>/dev/null"
         return if (tool.endsWith("amixer")) {
-            "$safeTool -c $card sset $safeCtrl $formattedVal 2>/dev/null; "
+            "$safeTool -c $card sset $safeCtrl $formattedVal $redirect; "
         } else if (dashD) {
-            "$safeTool -D $card $safeCtrl $formattedVal 2>/dev/null; "
+            "$safeTool -D $card $safeCtrl $formattedVal $redirect; "
         } else {
-            "$safeTool $safeCtrl $formattedVal 2>/dev/null; "
+            "$safeTool $safeCtrl $formattedVal $redirect; "
         }
     }
 
@@ -1654,6 +1689,12 @@ class VirtualAudioRouter(
             val hardBlock = listOf("tx", "adc", "dec", "mic", "dmic", "amic", "uplink", "_ul", "ul_", "record", "capture", "loopback")
             if (hardBlock.none { n.contains(it) }) return true
         }
+
+        // Exact hardware switches confirmed from Infinix X6833B / mt6789mt6366 audio_device.xml & dmesg:
+        // Turns off earpiece (RCV Mux), loudspeaker (LOL/HPL/HPR Mux), FourSemi/Transsion 2-in-1 SmartPA,
+        // Handset analog volume, sidetone echo, and modem->speaker DAC path (MD1_TO_ADDA_DL)
+        // WITHOUT touching UL2_CH1/UL_MONO_1_CH1 PCM_2_CAP_CH1 (VOICE_DOWNLINK capture) or incall_music.
+        if (n in MT6789_SAFE_SPEAKER_MUTE_CONTROLS) return true
 
         // Hard deny-list (protects VOICE_CALL capture, TX uplink, DSP & core call routing graph)
         val coreCaptureOrUplinkBlocked = if (expandedMtk) {
@@ -1680,6 +1721,7 @@ class VirtualAudioRouter(
         // Explicit physical speaker/SmartPA amp switches are safe even if tagged with i2s/tdm/voice
         val explicitAmpOverride = listOf(
             "smartpa", "smart_pa", "aw_dev", "aw_pa", "aw_spk", "aw88", "aw87", "awinic",
+            "tran_2n1", "tran_aw87", "fsm_", "foursemi",
             "fs16", "fs18", "sia81", "ext_speaker_amp", "ext_spk_amp", "speaker_amp",
             "spk_amp", "audio_amp_l", "audio_amp_r", "voice_amp", "rcv_amp", "ear_amp",
             "headset_speaker_amp", "tfa98", "tas25", "tas27", "cs35l", "rt55"
@@ -1975,6 +2017,12 @@ class VirtualAudioRouter(
                 .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
+            val callAssistantAttr = runCatching {
+                android.media.AudioAttributes.Builder()
+                    .setUsage(USAGE_CALL_ASSISTANT)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            }.getOrNull()
             val dtmfAttr = android.media.AudioAttributes.Builder()
                 .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
                 .build()
@@ -1986,6 +2034,9 @@ class VirtualAudioRouter(
 
             for (device in VOICE_OUTPUT_DEVICES) {
                 runCatching { method.invoke(null, voiceAttr, 0, device) }
+                if (callAssistantAttr != null && device != DEVICE_OUT_DEFAULT) {
+                    runCatching { method.invoke(null, callAssistantAttr, 0, device) }
+                }
                 runCatching { method.invoke(null, dtmfAttr, 0, device) }
                 if (ringAttr != null) {
                     runCatching { method.invoke(null, ringAttr, 0, device) }
@@ -2039,14 +2090,28 @@ class VirtualAudioRouter(
             DEVICE_OUT_DGTL_DOCK_HEADSET,
             DEVICE_OUT_DEFAULT
         )
-        private const val FOR_COMMUNICATION = 0
+        private const val USAGE_CALL_ASSISTANT = 17
         private const val FOR_MEDIA = 1
-        private const val FOR_RING = 2
-        private const val FOR_NOTIFICATION = 5
         private const val FORCE_NONE = 0
         private const val FORCE_HEADPHONES = 2
         private const val DEVICE_STATE_UNAVAILABLE = 0
         private const val DEVICE_STATE_AVAILABLE = 1
         private const val AUDIO_FORMAT_DEFAULT = 0
+
+        // Exact lowercased kctls verified from Infinix X6833B (/vendor/etc/audio_device.xml + dmesg):
+        // Safe to turn OFF during relayed calls without disrupting VOICE_DOWNLINK capture or incall_music.
+        private val MT6789_SAFE_SPEAKER_MUTE_CONTROLS = setOf(
+            "rcv mux",
+            "lol mux",
+            "hpl mux",
+            "hpr mux",
+            "tran_2n1_speaker_switch",
+            "tran_aw87xxx_speaker_switch",
+            "ext_speaker_amp switch",
+            "handset volume",
+            "sidetone filter switch",
+            "adda_dl_ch1 pcm_2_cap_ch1",
+            "adda_dl_ch2 pcm_2_cap_ch1"
+        )
     }
 }

@@ -328,7 +328,7 @@ fun GatewayDashboardScreen(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Upgrade System Power Module (v2.0.3)")
+                            Text("Upgrade System Power Module (v2.0.4)")
                         }
                     }
                 }

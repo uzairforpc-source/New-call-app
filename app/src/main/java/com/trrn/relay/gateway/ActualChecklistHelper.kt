@@ -311,8 +311,8 @@ object ActualChecklistHelper {
         val prop = """
             id=trrn_relay_gateway
             name=Simple Call System Power Module
-            version=v2.0.3
-            versionCode=29
+            version=v2.0.4
+            versionCode=30
             author=Simple Call
             description=Magisk/KernelSU/APatch priv-app module granting call audio capture/routing, virtual 3.5mm routing, auto-start on boot, lock-screen Wi-Fi keep-alive, and easy in-place APK updates.
         """.trimIndent()
@@ -323,6 +323,7 @@ object ActualChecklistHelper {
                     <permission name="android.permission.CAPTURE_AUDIO_OUTPUT" />
                     <permission name="android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT" />
                     <permission name="android.permission.MODIFY_AUDIO_ROUTING" />
+                    <permission name="android.permission.MODIFY_AUDIO_SETTINGS_PRIVILEGED" />
                     <permission name="android.permission.MODIFY_PHONE_STATE" />
                     <permission name="android.permission.READ_PRIVILEGED_PHONE_STATE" />
                     <permission name="android.permission.CONTROL_INCALL_EXPERIENCE" />
@@ -353,7 +354,7 @@ object ActualChecklistHelper {
             settings put global setting.duraspeed.enabled 0 >/dev/null 2>&1 || true
             settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true
             if command -v iw >/dev/null 2>&1; then iw dev wlan0 set power_save off >/dev/null 2>&1 || true; fi
-            for PERM in android.permission.RECORD_AUDIO android.permission.MODIFY_AUDIO_SETTINGS android.permission.MODIFY_AUDIO_ROUTING android.permission.CAPTURE_AUDIO_OUTPUT android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT android.permission.CONTROL_INCALL_EXPERIENCE android.permission.WRITE_SECURE_SETTINGS android.permission.READ_PHONE_STATE android.permission.CALL_PHONE android.permission.ANSWER_PHONE_CALLS android.permission.READ_CALL_LOG android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CONTACTS android.permission.POST_NOTIFICATIONS android.permission.ACCESS_COARSE_LOCATION android.permission.ACCESS_FINE_LOCATION android.permission.NEARBY_WIFI_DEVICES; do
+            for PERM in android.permission.RECORD_AUDIO android.permission.MODIFY_AUDIO_SETTINGS android.permission.MODIFY_AUDIO_ROUTING android.permission.MODIFY_AUDIO_SETTINGS_PRIVILEGED android.permission.MODIFY_PHONE_STATE android.permission.READ_PRIVILEGED_PHONE_STATE android.permission.CAPTURE_AUDIO_OUTPUT android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT android.permission.CONTROL_INCALL_EXPERIENCE android.permission.WRITE_SECURE_SETTINGS android.permission.READ_PHONE_STATE android.permission.CALL_PHONE android.permission.ANSWER_PHONE_CALLS android.permission.READ_CALL_LOG android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CONTACTS android.permission.POST_NOTIFICATIONS android.permission.ACCESS_COARSE_LOCATION android.permission.ACCESS_FINE_LOCATION android.permission.NEARBY_WIFI_DEVICES; do
               pm grant "${'$'}PKG" "${'$'}PERM" >/dev/null 2>&1 || true
             done
             am start-foreground-service -n "${'$'}PKG/.gateway.GatewayForegroundService" >/dev/null 2>&1 || am startservice -n "${'$'}PKG/.gateway.GatewayForegroundService" >/dev/null 2>&1 || true
@@ -378,7 +379,7 @@ EOF
 
         val res = RootShell.exec(script, timeoutMs = 20_000L)
         return if (res.ok) {
-            true to "System Power Module v2.0.3 installed! Reboot once to activate."
+            true to "System Power Module v2.0.4 installed! Reboot once to activate."
         } else {
             false to "Could not install module: ${res.output.ifBlank { "Root permission denied" }}"
         }

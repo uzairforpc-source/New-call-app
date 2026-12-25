@@ -16,10 +16,24 @@ jobs:
           java-version: 17
       - uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;26.3.11579264'
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 8.9
+      - name: Build bundled ALSA mixer helper (libtrrn_mixer.so)
+        run: |
+          NDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/26.3.11579264"
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          "$TOOLCHAIN/aarch64-linux-android26-clang" -O2 -Wall -Wextra -Werror -fPIE -pie \
+            -Wl,-z,max-page-size=16384 \
+            app/src/main/cpp/trrn_mixer.c \
+            -o app/src/main/jniLibs/arm64-v8a/libtrrn_mixer.so
+          "$TOOLCHAIN/armv7a-linux-androideabi26-clang" -O2 -Wall -Wextra -Werror -fPIE -pie \
+            -Wl,-z,max-page-size=16384 \
+            app/src/main/cpp/trrn_mixer.c \
+            -o app/src/main/jniLibs/armeabi-v7a/libtrrn_mixer.so
+          ls -la app/src/main/jniLibs/*/libtrrn_mixer.so
       - name: Verify permanent signing keystore
         run: |
           test -f app/signing/trrn-debug.p12

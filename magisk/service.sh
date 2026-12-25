@@ -47,6 +47,9 @@ for PERM in \
   android.permission.RECORD_AUDIO \
   android.permission.MODIFY_AUDIO_SETTINGS \
   android.permission.MODIFY_AUDIO_ROUTING \
+  android.permission.MODIFY_AUDIO_SETTINGS_PRIVILEGED \
+  android.permission.MODIFY_PHONE_STATE \
+  android.permission.READ_PRIVILEGED_PHONE_STATE \
   android.permission.CAPTURE_AUDIO_OUTPUT \
   android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT \
   android.permission.CONTROL_INCALL_EXPERIENCE \
