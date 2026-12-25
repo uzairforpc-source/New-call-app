@@ -64,7 +64,7 @@ struct IosControlView: View {
                     if let msg = dev.lastStatusMessage, !msg.isEmpty {
                         Text(msg)
                             .font(.caption)
-                            .foregroundColor(accentGreen)
+                            .foregroundColor(dev.lastStatusOk ? accentGreen : .orange)
                     }
                 }
 
@@ -160,6 +160,37 @@ struct IosControlView: View {
                     }
                     .tint(.orange)
                     .disabled(!isConnected)
+
+                    Toggle(isOn: Binding(
+                        get: { client.autoJoinHotspotEnabled },
+                        set: { enabled in
+                            CallHaptics.controlTap()
+                            client.setAutoJoinHotspotEnabled(enabled)
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Auto-Join Hotspot on Disconnect", systemImage: "wifi.exclamationmark")
+                            if !client.androidHotspotSsid.isEmpty {
+                                Text("Target: \(client.androidHotspotSsid)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Text("Connects to Android Hotspot when Wi-Fi drops")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .tint(accentGreen)
+
+                    if !isConnected && !client.androidHotspotSsid.isEmpty {
+                        Button {
+                            CallHaptics.controlTap()
+                            client.attemptAutoJoinAndroidHotspot(reason: "manual tap", force: true)
+                        } label: {
+                            Label("Connect to \(client.androidHotspotSsid)", systemImage: "personalhotspot")
+                        }
+                    }
                 }
 
                 // Notification Panel & Home Screen Widgets
@@ -570,6 +601,14 @@ struct IosControlView: View {
             .onAppear {
                 client.requestDeviceState()
             }
+            .task(id: isConnected) {
+                guard isConnected else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    client.requestDeviceState()
+                }
+            }
             .refreshable {
                 client.requestDeviceState()
             }
@@ -646,6 +685,7 @@ struct IosScreenMirrorSheet: View {
     @State private var dragStartTime: Date? = nil
     @State private var touchIndicator: CGPoint? = nil
     @State private var indicatorHideTask: Task<Void, Never>? = nil
+    @State private var bottomDismissDragY: CGFloat = 0
 
     private let accentGreen = Color(red: 0.20, green: 0.78, blue: 0.35)
 
@@ -654,6 +694,12 @@ struct IosScreenMirrorSheet: View {
         let h = client.mirrorResolution.height
         guard w > 0, h > 0 else { return 1080.0 / 2400.0 }
         return w / h
+    }
+
+    private func closeMirror() {
+        CallHaptics.controlTap()
+        client.stopScreenMirror()
+        isPresented = false
     }
 
     var body: some View {
@@ -666,12 +712,17 @@ struct IosScreenMirrorSheet: View {
                 ZStack {
                     Color.black
 
-                    if let frameImage = client.mirrorFrame {
+                    if client.mirrorUsingH264 || client.mirrorFrame != nil {
                         ZStack(alignment: .topLeading) {
-                            Image(uiImage: frameImage)
-                                .resizable()
-                                .interpolation(.medium)
-                                .frame(width: fit.width, height: fit.height)
+                            if client.mirrorUsingH264 {
+                                H264MirrorRepresentable()
+                                    .frame(width: fit.width, height: fit.height)
+                            } else if let frameImage = client.mirrorFrame {
+                                Image(uiImage: frameImage)
+                                    .resizable()
+                                    .interpolation(.medium)
+                                    .frame(width: fit.width, height: fit.height)
+                            }
 
                             if let pt = touchIndicator {
                                 Circle()
@@ -724,7 +775,7 @@ struct IosScreenMirrorSheet: View {
                                             client.sendScreenTouch(action: "tap", start: endNorm)
                                         }
                                     } else {
-                                        let swipeDur = max(90, min(850, elapsedMs))
+                                        let swipeDur = max(60, min(850, elapsedMs))
                                         client.sendScreenTouch(action: "swipe", start: startNorm, end: endNorm, durationMs: swipeDur)
                                     }
                                 }
@@ -744,13 +795,51 @@ struct IosScreenMirrorSheet: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .offset(y: min(0, bottomDismissDragY * 0.35))
+            .scaleEffect(1.0 - min(0.08, max(0, -bottomDismissDragY / 1400.0)))
             .ignoresSafeArea(edges: .bottom)
 
-            // Only button: floating cross to close screen mirror
+            // Bottom-edge swipe-up zone to exit screen mirror smoothly (without intercepting Android touches above it)
+            VStack {
+                Spacer()
+                ZStack {
+                    Color.clear
+                    Capsule()
+                        .fill(Color.white.opacity(bottomDismissDragY < -10 ? 0.85 : 0.45))
+                        .frame(width: 128, height: 5)
+                        .padding(.bottom, 8)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 10)
+                        .onChanged { value in
+                            if value.translation.height < 0 {
+                                bottomDismissDragY = value.translation.height
+                            }
+                        }
+                        .onEnded { value in
+                            let dy = value.translation.height
+                            let pred = value.predictedEndTranslation.height
+                            if dy < -65 || pred < -120 {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    bottomDismissDragY = -180
+                                }
+                                closeMirror()
+                            } else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                    bottomDismissDragY = 0
+                                }
+                            }
+                        }
+                )
+            }
+            .ignoresSafeArea(edges: .bottom)
+
+            // Floating cross button to exit screen mirror
             Button {
-                CallHaptics.controlTap()
-                client.stopScreenMirror()
-                isPresented = false
+                closeMirror()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 16, weight: .bold))
@@ -820,21 +909,21 @@ private struct ScreenMirrorSetupSheet: View {
     private let options: [MirrorQualityOption] = [
         MirrorQualityOption(
             id: "smooth",
-            title: "High Speed (Smooth)",
-            subtitle: "Best fluidity & fast touch response",
-            expectedFps: "~20–30 FPS"
+            title: "Ultra (H.264 Hardware)",
+            subtitle: "Best fluidity & <3ms touch response",
+            expectedFps: "50–60 FPS"
         ),
         MirrorQualityOption(
             id: "balanced",
             title: "Balanced",
-            subtitle: "Good clarity with lower battery load",
-            expectedFps: "~12–18 FPS"
+            subtitle: "Crisp clarity with lower bitrate",
+            expectedFps: "40–60 FPS"
         ),
         MirrorQualityOption(
             id: "saver",
             title: "Data Saver",
-            subtitle: "Ultra-lightweight for weak Wi-Fi",
-            expectedFps: "~6–10 FPS"
+            subtitle: "Lightweight for weak Wi-Fi/Hotspot",
+            expectedFps: "~30 FPS"
         )
     ]
 

@@ -212,7 +212,7 @@ class GatewayForegroundService : Service() {
         virtualAudioRouter = VirtualAudioRouter(this) { msg -> appendLog(msg) }
         virtualAudioRouter.setTestMode(prefs.getSpeakerLeakTestMode())
         callRecorder = CallRecorder(this)
-        screenMirrorManager = ScreenMirrorManager(this)
+        screenMirrorManager = ScreenMirrorManager(this) { _state.value.authToken }
         apkUpdateManager = ApkUpdateManager(this)
         audioBridge.onDownlinkTap = { frame -> callRecorder.onDownlinkFrame(frame) }
         audioBridge.onUplinkTap = { frame -> callRecorder.onUplinkFrame(frame) }
@@ -990,6 +990,7 @@ class GatewayForegroundService : Service() {
         _state.value = _state.value.copy(connectedTerminals = authenticatedClients.size)
         if (anyCallClientLeft) return
 
+        smartNetworkManager?.onActorDisconnected()
         val liveCall = TelecomStateRegistry.callState.value
         cancelIncomingAckAndFallbackRing()
         audioBridge.stopBridge()
@@ -2054,6 +2055,8 @@ class GatewayForegroundService : Service() {
                         } else {
                             appendLog("Actor phone reconnected cleanly")
                         }
+                        val (hsSsid, hsPass) = smartNetworkManager?.getEffectiveHotspotCredentials()
+                            ?: (prefs.getHotspotSsid() to prefs.getHotspotPassword())
                         safeSend(
                             conn,
                             TrrnJson.encode(
@@ -2064,7 +2067,10 @@ class GatewayForegroundService : Service() {
                                     udpPort = TrrnConstants.UDP_PORT,
                                     codec = "opus",
                                     securityHardened = true,
-                                    blockedNumbers = prefs.getBlockedNumbers()
+                                    blockedNumbers = prefs.getBlockedNumbers(),
+                                    hotspotSsid = hsSsid,
+                                    hotspotPassword = hsPass,
+                                    mirrorPort = TrrnConstants.SCREEN_MIRROR_PORT
                                 )
                             )
                         )
@@ -2498,13 +2504,6 @@ class GatewayForegroundService : Service() {
                     serviceScope.launch(Dispatchers.IO) {
                         val (ok, msg) = DeviceControlHelper.executeAction(this@GatewayForegroundService, action, value)
                         appendLog("Remote control '$action'=${value ?: ""}: $msg")
-                        val settleMs = when (action.lowercase()) {
-                            "find_phone", "flashlight", "ringer_mode", "screen_lock", "screen_wake" -> 0L
-                            else -> 120L
-                        }
-                        if (settleMs > 0L) {
-                            delay(settleMs)
-                        }
                         val snap = DeviceControlHelper.getState(this@GatewayForegroundService, statusMessage = msg)
                         broadcastSignaling(buildDeviceStateEnvelope(snap, reqId, ok))
                     }
@@ -2520,10 +2519,11 @@ class GatewayForegroundService : Service() {
                                 screenMirrorManager.stop()
                                 return@start
                             }
+                            val isH264 = packet.size > 2 && packet[2] == 2.toByte()
                             mirrorSubscribers.forEach { sub ->
                                 if (sub.isOpen) {
-                                    // Skip frame if socket already has queued data so live view never falls behind
-                                    if (!sub.hasBufferedData()) {
+                                    // For legacy v1 JPEG skip stale frames when buffered; for H.264 preserve P-frame order
+                                    if (isH264 || !sub.hasBufferedData()) {
                                         runCatching { sub.send(packet) }
                                     }
                                 } else {
@@ -2539,6 +2539,7 @@ class GatewayForegroundService : Service() {
                                 type = "SCREEN_MIRROR_STATE",
                                 deviceId = _state.value.deviceId,
                                 mirrorActive = active,
+                                mirrorPort = TrrnConstants.SCREEN_MIRROR_PORT,
                                 screenQuality = screenMirrorManager.currentQuality.id,
                                 screenWidth = w,
                                 screenHeight = h,
@@ -2566,6 +2567,7 @@ class GatewayForegroundService : Service() {
                                 type = "SCREEN_MIRROR_STATE",
                                 deviceId = _state.value.deviceId,
                                 mirrorActive = screenMirrorManager.isRunning,
+                                mirrorPort = TrrnConstants.SCREEN_MIRROR_PORT,
                                 screenQuality = screenMirrorManager.currentQuality.id,
                                 screenWidth = w,
                                 screenHeight = h,
@@ -2588,6 +2590,7 @@ class GatewayForegroundService : Service() {
                                 type = "SCREEN_MIRROR_STATE",
                                 deviceId = _state.value.deviceId,
                                 mirrorActive = screenMirrorManager.isRunning,
+                                mirrorPort = TrrnConstants.SCREEN_MIRROR_PORT,
                                 screenQuality = screenMirrorManager.currentQuality.id,
                                 screenWidth = w,
                                 screenHeight = h,
@@ -2911,6 +2914,8 @@ class GatewayForegroundService : Service() {
         requestId: String?,
         success: Boolean
     ): SignalingEnvelope {
+        val (hsSsid, hsPass) = smartNetworkManager?.getEffectiveHotspotCredentials()
+            ?: (prefs.getHotspotSsid() to prefs.getHotspotPassword())
         return SignalingEnvelope(
             type = "DEVICE_STATE",
             deviceId = _state.value.deviceId,
@@ -2920,6 +2925,8 @@ class GatewayForegroundService : Service() {
             mobileDataEnabled = snap.mobileDataEnabled,
             dataSimSlot = snap.dataSimSlot,
             hotspotEnabled = snap.hotspotEnabled,
+            hotspotSsid = hsSsid,
+            hotspotPassword = hsPass,
             wifiEnabled = snap.wifiEnabled,
             bluetoothEnabled = snap.bluetoothEnabled,
             airplaneModeEnabled = snap.airplaneModeEnabled,

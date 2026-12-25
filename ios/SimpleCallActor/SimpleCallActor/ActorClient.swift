@@ -12,6 +12,9 @@ import os
 #if canImport(ActivityKit)
 import ActivityKit
 #endif
+#if canImport(NetworkExtension)
+import NetworkExtension
+#endif
 
 private enum PeerConfigKeychain {
     private static let service = "com.trrn.relay.actor.pairing"
@@ -195,10 +198,15 @@ final class ActorClient: ObservableObject {
     @Published var dataLiveActivityEnabled: Bool = false
     @Published var mirrorFrame: UIImage? = nil
     @Published var mirrorActive: Bool = false
+    @Published var mirrorUsingH264: Bool = false
+    @Published var mirrorPort: UInt16 = ActorConstants.mirrorPort
     @Published var mirrorQuality: String = "smooth"
     @Published var mirrorResolution: CGSize = CGSize(width: 1080, height: 2400)
     @Published var mirrorFps: Double = 0
     @Published var mirrorStatusMessage: String? = nil
+    @Published var androidHotspotSsid: String = ""
+    @Published var androidHotspotPassword: String = ""
+    @Published var autoJoinHotspotEnabled: Bool = true
     @Published var peerAppVersionName: String = ""
     @Published var peerAppVersionCode: Int64 = 0
     @Published var apkUploadInProgress: Bool = false
@@ -217,7 +225,15 @@ final class ActorClient: ObservableObject {
     private var mirrorHighestDecodedSeq: UInt32 = 0
     private var mirrorLatestIncomingSeq: UInt32 = 0
     private let mirrorDecodeQueue = DispatchQueue(label: "com.trrn.relay.mirror.decode", qos: .userInteractive)
+    private let mirrorTcpQueue = DispatchQueue(label: "com.trrn.relay.mirror.tcp", qos: .userInteractive)
+    private var mirrorTcpConn: NWConnection? = nil
+    private var mirrorTcpRecvBuf = Data()
+    private var mirrorTcpConnected = false
     private let mirrorSeqLock = UnfairLock()
+    private var pendingControlOverrides: [String: (reqId: String, expiresAt: Date)] = [:]
+    private var lastHotspotJoinAttemptAt: Date = .distantPast
+    private var pendingHotspotJoinWhenActive: Bool = false
+    private var isJoiningHotspot: Bool = false
     private var apkUploadTask: Task<Void, Never>? = nil
     private var audioChipActiveRequestId: String? = nil
     private var audioChipChunkBuffer: [Int: String] = [:]
@@ -345,6 +361,9 @@ final class ActorClient: ObservableObject {
         static let blockedNumbers = "actor_blocked_numbers"
         static let pinnedThreads = "actor_pinned_threads"
         static let dataLiveActivityEnabled = "actor_data_live_activity"
+        static let androidHotspotSsid = "actor_android_hotspot_ssid"
+        static let androidHotspotPassword = "actor_android_hotspot_pass"
+        static let autoJoinHotspot = "actor_auto_join_hotspot"
     }
 
     init() {
@@ -441,6 +460,11 @@ final class ActorClient: ObservableObject {
         if let rawMode = defaults.string(forKey: Keys.badgeMode),
            let mode = AppBadgeMode(rawValue: rawMode) {
             self.badgeMode = mode
+        }
+        self.androidHotspotSsid = defaults.string(forKey: Keys.androidHotspotSsid) ?? ""
+        self.androidHotspotPassword = defaults.string(forKey: Keys.androidHotspotPassword) ?? ""
+        if defaults.object(forKey: Keys.autoJoinHotspot) != nil {
+            self.autoJoinHotspotEnabled = defaults.bool(forKey: Keys.autoJoinHotspot)
         }
         self.unreadMessagesCount = defaults.integer(forKey: Keys.unreadSmsCount)
         if let raw = defaults.data(forKey: Keys.recents),
@@ -638,6 +662,9 @@ final class ActorClient: ObservableObject {
                 syncAllDataSilently()
             }
         } else if !isManualUnpair {
+            if pendingHotspotJoinWhenActive || Self.getLocalWiFiAddress() == nil {
+                attemptAutoJoinAndroidHotspot(reason: "app active while disconnected")
+            }
             startDiscovery()
         }
     }
@@ -1673,11 +1700,17 @@ final class ActorClient: ObservableObject {
     func sendDeviceControl(action: String, value: String? = nil) {
         guard connectionState == .connected else {
             remoteDeviceState.lastStatusMessage = "Not connected to Android phone."
+            remoteDeviceState.lastStatusOk = false
             return
         }
-        // Optimistic immediate UI & widget update for snappy controls (confirmed by Android DEVICE_STATE)
+        let key = action.lowercased()
+        let reqId = UUID().uuidString
+        let lockDuration: TimeInterval = (key == "data_sim" || key == "hotspot" || key == "airplane_mode") ? 5.0 : 3.5
+        pendingControlOverrides[key] = (reqId: reqId, expiresAt: Date().addingTimeInterval(lockDuration))
+
+        // Optimistic immediate UI & widget update (protected against stale polls until Android confirms reqId)
         let boolVal = (value ?? "").lowercased() == "true"
-        switch action.lowercased() {
+        switch key {
         case "mobile_data": remoteDeviceState.mobileDataEnabled = boolVal
         case "data_sim": remoteDeviceState.dataSimSlot = Int(value ?? "0") ?? remoteDeviceState.dataSimSlot
         case "hotspot": remoteDeviceState.hotspotEnabled = boolVal
@@ -1690,17 +1723,103 @@ final class ActorClient: ObservableObject {
         case "screen_lock": remoteDeviceState.screenOn = false
         default: break
         }
+        remoteDeviceState.lastStatusOk = true
         deviceControlBusy = false
         syncControlWidgetSnapshot()
         sendEnvelope(
             SignalingEnvelope(
                 type: "DEVICE_CONTROL",
                 deviceId: deviceId,
-                requestId: UUID().uuidString,
+                requestId: reqId,
                 controlAction: action,
                 controlValue: value
             )
         )
+    }
+
+    func updateAndroidHotspotCredentials(ssid: String, password: String) {
+        let cleanSsid = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPass = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        androidHotspotSsid = cleanSsid
+        androidHotspotPassword = cleanPass
+        remoteDeviceState.hotspotSsid = cleanSsid
+        remoteDeviceState.hotspotPassword = cleanPass
+        defaults.set(cleanSsid, forKey: Keys.androidHotspotSsid)
+        defaults.set(cleanPass, forKey: Keys.androidHotspotPassword)
+    }
+
+    func setAutoJoinHotspotEnabled(_ enabled: Bool) {
+        autoJoinHotspotEnabled = enabled
+        defaults.set(enabled, forKey: Keys.autoJoinHotspot)
+    }
+
+    func attemptAutoJoinAndroidHotspot(reason: String, force: Bool = false) {
+        #if canImport(NetworkExtension)
+        guard autoJoinHotspotEnabled, isBound, !isManualUnpair else { return }
+        if connectionState == .connected && isSocketAlive && !force { return }
+        let ssid = androidHotspotSsid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ssid.isEmpty else { return }
+
+        if UIApplication.shared.applicationState != .active {
+            pendingHotspotJoinWhenActive = true
+            return
+        }
+        pendingHotspotJoinWhenActive = false
+
+        let now = Date()
+        if !force && (isJoiningHotspot || now.timeIntervalSince(lastHotspotJoinAttemptAt) < 18.0) {
+            return
+        }
+        isJoiningHotspot = true
+        lastHotspotJoinAttemptAt = now
+        statusDetail = "Connecting to Android Hotspot (\(ssid))..."
+
+        let pass = androidHotspotPassword
+        let config: NEHotspotConfiguration
+        if pass.count >= 8 {
+            config = NEHotspotConfiguration(ssid: ssid, passphrase: pass, isWEP: false)
+        } else {
+            config = NEHotspotConfiguration(ssid: ssid)
+        }
+        config.joinOnce = false
+
+        NEHotspotConfigurationManager.shared.apply(config) { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isJoiningHotspot = false
+                if let error = error as NSError? {
+                    // Code 13 = alreadyAssociated, treat as success!
+                    if error.domain == NEHotspotConfigurationErrorDomain && error.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                        self.statusDetail = "Connected to Hotspot (\(ssid)) — finding Android..."
+                        self.probeHotspotGatewayAddresses()
+                    } else if error.domain == NEHotspotConfigurationErrorDomain && error.code == NEHotspotConfigurationError.userDenied.rawValue {
+                        self.statusDetail = "Tap Connect Hotspot to join \(ssid)."
+                    } else {
+                        self.startDiscovery()
+                    }
+                    return
+                }
+                self.statusDetail = "Joined Hotspot (\(ssid)) — connecting..."
+                self.probeHotspotGatewayAddresses()
+            }
+        }
+        #endif
+    }
+
+    private func probeHotspotGatewayAddresses() {
+        guard let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty else {
+            startDiscovery()
+            return
+        }
+        let candidates = ["192.168.43.1", "192.168.137.1", "192.168.1.1"]
+        for (idx, ip) in candidates.enumerated() {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(idx * 250_000_000))
+                guard let self, self.isBound, !self.isManualUnpair, !(self.connectionState == .connected && self.isSocketAlive) else { return }
+                self.connectWebSocket(address: ip, pin: nil, token: token)
+            }
+        }
+        startDiscovery()
     }
 
     func syncAllNow() {
@@ -1730,7 +1849,10 @@ final class ActorClient: ObservableObject {
         mirrorHighestDecodedSeq = 0
         mirrorFrameTimestamps.removeAll()
         mirrorFps = 0
-        mirrorStatusMessage = "Starting Android screen stream..."
+        mirrorFrame = nil
+        mirrorUsingH264 = false
+        H264MirrorDecoder.shared.reset()
+        mirrorStatusMessage = "Starting 60 FPS Android screen stream..."
         mirrorActive = true
         sendEnvelope(
             SignalingEnvelope(
@@ -1740,16 +1862,20 @@ final class ActorClient: ObservableObject {
                 screenQuality: q
             )
         )
+        connectMirrorTcp(port: mirrorPort)
     }
 
     func stopScreenMirror() {
         mirrorActive = false
+        mirrorUsingH264 = false
         mirrorFps = 0
         mirrorFrameTimestamps.removeAll()
         mirrorStatusMessage = nil
         mirrorSeqLock.lock()
         mirrorLatestIncomingSeq = 0
         mirrorSeqLock.unlock()
+        disconnectMirrorTcp()
+        H264MirrorDecoder.shared.reset()
         guard connectionState == .connected else { return }
         sendEnvelope(
             SignalingEnvelope(
@@ -1758,6 +1884,98 @@ final class ActorClient: ObservableObject {
                 requestId: UUID().uuidString
             )
         )
+    }
+
+    private func connectMirrorTcp(port: UInt16) {
+        disconnectMirrorTcp()
+        guard mirrorActive else { return }
+        let host = (discoveredHostIp?.isEmpty == false ? discoveredHostIp : defaults.string(forKey: Keys.boundHostIp)) ?? ""
+        guard !host.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let authToken = activeSessionToken ?? defaults.string(forKey: Keys.boundToken) ?? ""
+
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        tcpOpts.enableFastOpen = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        mirrorTcpConn = conn
+        mirrorTcpConnected = false
+        mirrorTcpQueue.async { [weak self] in
+            self?.mirrorTcpRecvBuf.removeAll(keepingCapacity: true)
+        }
+
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                let authData = Data((authToken + "\n").utf8)
+                conn.send(content: authData, completion: .contentProcessed { _ in })
+                Task { @MainActor [weak self] in
+                    self?.mirrorTcpConnected = true
+                }
+                self.receiveMirrorTcpLoop(conn: conn)
+            case .failed, .cancelled:
+                Task { @MainActor [weak self] in
+                    if self?.mirrorTcpConn === conn {
+                        self?.mirrorTcpConnected = false
+                    }
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: mirrorTcpQueue)
+    }
+
+    private func disconnectMirrorTcp() {
+        mirrorTcpConnected = false
+        mirrorTcpConn?.cancel()
+        mirrorTcpConn = nil
+        mirrorTcpQueue.async { [weak self] in
+            self?.mirrorTcpRecvBuf.removeAll(keepingCapacity: false)
+        }
+    }
+
+    private func receiveMirrorTcpLoop(conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 131072) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.mirrorTcpRecvBuf.append(data)
+                while self.mirrorTcpRecvBuf.count >= 4 {
+                    let b0 = Int(self.mirrorTcpRecvBuf[self.mirrorTcpRecvBuf.startIndex])
+                    let b1 = Int(self.mirrorTcpRecvBuf[self.mirrorTcpRecvBuf.startIndex + 1])
+                    let b2 = Int(self.mirrorTcpRecvBuf[self.mirrorTcpRecvBuf.startIndex + 2])
+                    let b3 = Int(self.mirrorTcpRecvBuf[self.mirrorTcpRecvBuf.startIndex + 3])
+                    let packetLen = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+                    if packetLen < 13 || packetLen > 4 * 1024 * 1024 {
+                        self.mirrorTcpRecvBuf.removeAll()
+                        conn.cancel()
+                        return
+                    }
+                    guard self.mirrorTcpRecvBuf.count >= 4 + packetLen else { break }
+                    let pktStart = self.mirrorTcpRecvBuf.startIndex + 4
+                    let packet = self.mirrorTcpRecvBuf.subdata(in: pktStart..<(pktStart + packetLen))
+                    self.mirrorTcpRecvBuf.removeSubrange(self.mirrorTcpRecvBuf.startIndex..<(pktStart + packetLen))
+                    self.handleIncomingBinary(packet)
+                }
+            }
+            if isComplete || error != nil {
+                Task { @MainActor [weak self] in
+                    if self?.mirrorTcpConn === conn {
+                        self?.mirrorTcpConnected = false
+                    }
+                }
+                return
+            }
+            self.receiveMirrorTcpLoop(conn: conn)
+        }
+    }
+
+    private func sendFastMirrorTcpLine(_ line: String) -> Bool {
+        guard mirrorTcpConnected, let conn = mirrorTcpConn else { return false }
+        let payload = Data((line + "\n").utf8)
+        conn.send(content: payload, completion: .contentProcessed { _ in })
+        return true
     }
 
     func setScreenMirrorQuality(_ quality: String) {
@@ -1784,6 +2002,19 @@ final class ActorClient: ObservableObject {
         let cy = max(0.0, min(1.0, Double(start.y)))
         let ex = end.map { max(0.0, min(1.0, Double($0.x))) }
         let ey = end.map { max(0.0, min(1.0, Double($0.y))) }
+
+        // Fast path: straight over TCP_NODELAY mirror socket (<3ms!)
+        let sentFast: Bool
+        switch action.lowercased() {
+        case "swipe":
+            sentFast = sendFastMirrorTcpLine("SWIPE \(cx) \(cy) \(ex ?? cx) \(ey ?? cy) \(durationMs ?? 180)")
+        case "long_press":
+            sentFast = sendFastMirrorTcpLine("LONG \(cx) \(cy) \(durationMs ?? 550)")
+        default:
+            sentFast = sendFastMirrorTcpLine("TAP \(cx) \(cy)")
+        }
+        if sentFast { return }
+
         sendEnvelope(
             SignalingEnvelope(
                 type: "SCREEN_TOUCH",
@@ -1801,6 +2032,7 @@ final class ActorClient: ObservableObject {
     func sendScreenKey(_ keyAction: String) {
         guard connectionState == .connected else { return }
         CallHaptics.controlTap()
+        if sendFastMirrorTcpLine("KEY \(keyAction)") { return }
         sendEnvelope(
             SignalingEnvelope(
                 type: "SCREEN_KEY",
@@ -1995,15 +2227,34 @@ final class ActorClient: ObservableObject {
     private func handleIncomingBinary(_ data: Data) {
         guard data.count > 12,
               data[0] == UInt8((ActorConstants.screenMagic >> 8) & 0xFF),
-              data[1] == UInt8(ActorConstants.screenMagic & 0xFF),
-              data[2] == 1 else {
+              data[1] == UInt8(ActorConstants.screenMagic & 0xFF) else {
             return
         }
+        let version = data[2]
+        let flags = data[3]
         let width = (Int(data[4]) << 8) | Int(data[5])
         let height = (Int(data[6]) << 8) | Int(data[7])
         let seq = (UInt32(data[8]) << 24) | (UInt32(data[9]) << 16) | (UInt32(data[10]) << 8) | UInt32(data[11])
-        let jpegData = data.subdata(in: 12..<data.count)
+        let payload = data.subdata(in: 12..<data.count)
 
+        // v2 = Hardware H.264 Annex-B (zero-copy VideoToolbox + AVSampleBufferDisplayLayer!)
+        if version == 2 {
+            let isKey = (flags & 0x01) != 0
+            H264MirrorDecoder.shared.enqueueAnnexBFrame(payload, isKeyframe: isKey)
+            Task { @MainActor [weak self] in
+                guard let self, self.mirrorActive else { return }
+                if !self.mirrorUsingH264 {
+                    self.mirrorUsingH264 = true
+                }
+                if width > 0 && height > 0 && (Int(self.mirrorResolution.width) != width || Int(self.mirrorResolution.height) != height) {
+                    self.mirrorResolution = CGSize(width: width, height: height)
+                }
+            }
+            return
+        }
+
+        // v1 = Legacy JPEG fallback
+        guard version == 1 else { return }
         mirrorSeqLock.lock()
         if seq > mirrorLatestIncomingSeq || mirrorLatestIncomingSeq - seq > 50 {
             mirrorLatestIncomingSeq = seq
@@ -2015,11 +2266,10 @@ final class ActorClient: ObservableObject {
             self.mirrorSeqLock.lock()
             let latest = self.mirrorLatestIncomingSeq
             self.mirrorSeqLock.unlock()
-            // Skip stale intermediate frames if a fresher frame already arrived so latency stays minimal
             if latest > seq && latest - seq < 50 {
                 return
             }
-            guard let img = UIImage(data: jpegData) else { return }
+            guard let img = UIImage(data: payload) else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.mirrorActive else { return }
                 guard seq >= self.mirrorHighestDecodedSeq || self.mirrorHighestDecodedSeq - seq > 50 else { return }
@@ -2468,7 +2718,14 @@ final class ActorClient: ObservableObject {
                 self.lastPathSignature = signature
                 self.lastWifiIp = wifiIp
 
-                guard path.status == .satisfied, changed, !self.isManualUnpair else { return }
+                guard !self.isManualUnpair else { return }
+
+                // If Wi-Fi disconnected completely, automatically join the paired Android hotspot!
+                if self.isBound && wifiIp.isEmpty && !(self.connectionState == .connected && self.isSocketAlive) {
+                    self.attemptAutoJoinAndroidHotspot(reason: "wifi disconnected")
+                }
+
+                guard path.status == .satisfied, changed else { return }
 
                 // Never knock a healthy live socket into .reconnecting on background cellular/AWDL/utun churn!
                 if self.isSocketAlive && self.webSocketTask?.state == .running {
@@ -2892,6 +3149,12 @@ final class ActorClient: ObservableObject {
             if let serverBlocked = env.blockedNumbers {
                 blockedNumbers = serverBlocked
                 defaults.set(serverBlocked, forKey: Keys.blockedNumbers)
+            }
+            if let hsSsid = env.hotspotSsid, !hsSsid.isEmpty {
+                updateAndroidHotspotCredentials(ssid: hsSsid, password: env.hotspotPassword ?? androidHotspotPassword)
+            }
+            if let mp = env.mirrorPort, mp > 0 && mp <= 65535 {
+                mirrorPort = UInt16(mp)
             }
             startHeartbeat()
             sendHeartbeatProbe()
@@ -3322,20 +3585,44 @@ final class ActorClient: ObservableObject {
 
         case "DEVICE_STATE":
             deviceControlBusy = false
+            let now = Date()
+            let respReqId = env.requestId
+            // Drop expired override locks
+            pendingControlOverrides = pendingControlOverrides.filter { $0.value.expiresAt > now }
+
+            func shouldAccept(_ key: String) -> Bool {
+                guard let pending = pendingControlOverrides[key] else { return true }
+                if let respReqId, respReqId == pending.reqId {
+                    pendingControlOverrides.removeValue(forKey: key)
+                    return true
+                }
+                return false
+            }
+
             var updated = remoteDeviceState
-            if let v = env.mobileDataEnabled { updated.mobileDataEnabled = v }
-            if let v = env.dataSimSlot { updated.dataSimSlot = v }
-            if let v = env.hotspotEnabled { updated.hotspotEnabled = v }
-            if let v = env.wifiEnabled { updated.wifiEnabled = v }
-            if let v = env.bluetoothEnabled { updated.bluetoothEnabled = v }
-            if let v = env.airplaneModeEnabled { updated.airplaneModeEnabled = v }
-            if let v = env.flashlightEnabled { updated.flashlightEnabled = v }
-            if let v = env.ringerMode { updated.ringerMode = v }
+            if let v = env.mobileDataEnabled, shouldAccept("mobile_data") { updated.mobileDataEnabled = v }
+            if let v = env.dataSimSlot, shouldAccept("data_sim") { updated.dataSimSlot = v }
+            if let v = env.hotspotEnabled, shouldAccept("hotspot") { updated.hotspotEnabled = v }
+            if let hsSsid = env.hotspotSsid, !hsSsid.isEmpty {
+                updated.hotspotSsid = hsSsid
+                updated.hotspotPassword = env.hotspotPassword ?? updated.hotspotPassword
+                if hsSsid != androidHotspotSsid || (env.hotspotPassword ?? androidHotspotPassword) != androidHotspotPassword {
+                    updateAndroidHotspotCredentials(ssid: hsSsid, password: env.hotspotPassword ?? androidHotspotPassword)
+                }
+            }
+            if let v = env.wifiEnabled, shouldAccept("wifi") { updated.wifiEnabled = v }
+            if let v = env.bluetoothEnabled, shouldAccept("bluetooth") { updated.bluetoothEnabled = v }
+            if let v = env.airplaneModeEnabled, shouldAccept("airplane_mode") { updated.airplaneModeEnabled = v }
+            if let v = env.flashlightEnabled, shouldAccept("flashlight") { updated.flashlightEnabled = v }
+            if let v = env.ringerMode, shouldAccept("ringer_mode") { updated.ringerMode = v }
             if let v = env.batteryPercent { updated.batteryPercent = v }
             if let v = env.batteryCharging { updated.batteryCharging = v }
             if let v = env.screenOn { updated.screenOn = v }
-            if let msg = env.message, !msg.isEmpty { updated.lastStatusMessage = msg }
-            updated.lastUpdatedAt = Date()
+            if let msg = env.message, !msg.isEmpty {
+                updated.lastStatusMessage = msg
+                updated.lastStatusOk = env.success ?? true
+            }
+            updated.lastUpdatedAt = now
             remoteDeviceState = updated
             syncControlWidgetSnapshot()
 
@@ -3345,6 +3632,13 @@ final class ActorClient: ObservableObject {
         case "SCREEN_MIRROR_STATE":
             if let active = env.mirrorActive {
                 mirrorActive = active
+            }
+            if let mp = env.mirrorPort, mp > 0 && mp <= 65535 {
+                let nextPort = UInt16(mp)
+                mirrorPort = nextPort
+                if mirrorActive && !mirrorTcpConnected {
+                    connectMirrorTcp(port: nextPort)
+                }
             }
             if let q = env.screenQuality, !q.isEmpty {
                 mirrorQuality = q
@@ -3568,6 +3862,9 @@ final class ActorClient: ObservableObject {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 if self.isBound && !self.isManualUnpair && !(self.connectionState == .connected && self.isSocketAlive) {
+                    if self.reconnectAttempt >= 2 || Self.getLocalWiFiAddress() == nil {
+                        self.attemptAutoJoinAndroidHotspot(reason: "reconnect attempt \(self.reconnectAttempt)")
+                    }
                     // On first four retries, immediately re-try the last working IP before doing a full subnet scan
                     if self.reconnectAttempt <= 4 && !hostAddress.isEmpty {
                         self.connectWebSocket(address: hostAddress, pin: nil, token: token)

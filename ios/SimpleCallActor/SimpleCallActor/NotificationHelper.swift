@@ -3,6 +3,7 @@ import UserNotifications
 import AudioToolbox
 import AVFoundation
 import CoreMedia
+import CoreHaptics
 import UIKit
 
 final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAudioPlayerDelegate {
@@ -39,6 +40,9 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     private var availableSounds: Set<String> = []
     private var smsIconMasterUrl: URL?
     private var otpIconMasterUrl: URL?
+    private var hapticEngine: CHHapticEngine?
+    private var isRinging: Bool = false
+    private var interruptionObserverInstalled: Bool = false
 
     private override init() {
         super.init()
@@ -583,58 +587,136 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
 
     // MARK: - Playback, Vibrations & Preview
 
+    private func ensureHapticEngine() -> CHHapticEngine? {
+        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return nil }
+        if hapticEngine == nil {
+            hapticEngine = try? CHHapticEngine()
+            hapticEngine?.playsHapticsOnly = true
+            hapticEngine?.isAutoShutdownEnabled = false
+        }
+        try? hapticEngine?.start()
+        return hapticEngine
+    }
+
+    private func playStrongHapticBurst(durationSec: Double = 0.72) {
+        if let engine = ensureHapticEngine() {
+            let events: [CHHapticEvent] = [
+                CHHapticEvent(
+                    eventType: .hapticContinuous,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 1.0),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.85)
+                    ],
+                    relativeTime: 0.0,
+                    duration: durationSec
+                ),
+                CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 1.0),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 1.0)
+                    ],
+                    relativeTime: 0.0
+                ),
+                CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 1.0),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.95)
+                    ],
+                    relativeTime: min(0.32, durationSec * 0.45)
+                )
+            ]
+            if let pattern = try? CHHapticPattern(events: events, parameters: []),
+               let player = try? engine.makePlayer(with: pattern) {
+                try? player.start(atTime: CHHapticTimeImmediate)
+            }
+        }
+        // Always layer the strong classic motor vibration as well so it works everywhere (including CallKit/background)
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+    }
+
     private func fireVibrationBeat(pattern: IncomingVibratePattern) {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             switch pattern {
             case .longCall:
-                // Sustained multi-pulse call vibration so it clearly stands apart from short SMS buzzes
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-                let impact = UIImpactFeedbackGenerator(style: .heavy)
-                impact.prepare()
-                impact.impactOccurred(intensity: 1.0)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
+                // Punchy continuous phone-ring rumble + triple full-power motor pulse
+                self.playStrongHapticBurst(durationSec: 0.92)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                    guard self.vibrateTimer != nil else { return }
                     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.84) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.68) {
+                    guard self.vibrateTimer != nil else { return }
                     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-                    impact.impactOccurred(intensity: 1.0)
                 }
             case .classic:
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                self.playStrongHapticBurst(durationSec: 0.6)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
+                    guard self.vibrateTimer != nil else { return }
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                }
             case .heartbeat:
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    let impact = UIImpactFeedbackGenerator(style: .heavy)
-                    impact.impactOccurred(intensity: 1.0)
+                self.playStrongHapticBurst(durationSec: 0.45)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                    guard self.vibrateTimer != nil else { return }
+                    self.playStrongHapticBurst(durationSec: 0.35)
                 }
             case .rapid:
-                let impact = UIImpactFeedbackGenerator(style: .heavy)
-                impact.prepare()
-                impact.impactOccurred(intensity: 1.0)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    impact.impactOccurred(intensity: 0.9)
+                self.playStrongHapticBurst(durationSec: 0.28)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+                    guard self.vibrateTimer != nil else { return }
+                    self.playStrongHapticBurst(durationSec: 0.28)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    impact.impactOccurred(intensity: 1.0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.52) {
+                    guard self.vibrateTimer != nil else { return }
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
                 }
             case .gentle:
-                let impact = UIImpactFeedbackGenerator(style: .medium)
-                impact.impactOccurred(intensity: 0.8)
+                self.playStrongHapticBurst(durationSec: 0.35)
             }
         }
     }
 
     private func scheduleVibration(pattern: IncomingVibratePattern) {
         vibrateTimer?.invalidate()
-        fireVibrationBeat(pattern: pattern)
-        vibrateTimer = Timer.scheduledTimer(withTimeInterval: pattern.intervalSec, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: pattern.intervalSec, repeats: true) { [weak self] _ in
             self?.fireVibrationBeat(pattern: pattern)
         }
+        // .common mode keeps vibrating smoothly even while scrolling, dragging banners, or minimizing
+        RunLoop.main.add(timer, forMode: .common)
+        vibrateTimer = timer
+        fireVibrationBeat(pattern: pattern)
     }
 
     func startIncomingVibrateOnly(pattern: IncomingVibratePattern) {
         vibrateTimer?.invalidate()
         scheduleVibration(pattern: pattern)
+    }
+
+    private func installInterruptionObserverIfNeeded() {
+        guard !interruptionObserverInstalled else { return }
+        interruptionObserverInstalled = true
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, self.isRinging,
+                  let info = note.userInfo,
+                  let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw),
+                  type == .ended else {
+                return
+            }
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
+            try? session.setActive(true)
+            if self.ringPlayer?.isPlaying != true {
+                self.ringPlayer?.play()
+            }
+        }
     }
 
     func startRingtone(
@@ -644,16 +726,30 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         vibratePattern: IncomingVibratePattern = .longCall
     ) {
         stopRingtone()
+        isRinging = true
+        installInterruptionObserverIfNeeded()
+
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
+        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
         try? session.setActive(true)
 
         if ringtonePreset == .systemDefault {
-            // Respect "iPhone Default" rather than substituting Classic WAV
+            // Loop a loud dual-tone ringtone on AVAudioSession.playback so it keeps ringing even when banner is minimized
+            let wav = Self.generateClassicRingtoneWav(durationSec: 4.0)
+            if let player = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
+                player.numberOfLoops = -1
+                player.volume = 1.0
+                player.prepareToPlay()
+                player.play()
+                ringPlayer = player
+            }
             AudioServicesPlayAlertSound(1005)
-            systemRingTimer = Timer.scheduledTimer(withTimeInterval: 2.6, repeats: true) { _ in
+            let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
+                guard let self, self.isRinging else { return }
                 AudioServicesPlayAlertSound(1005)
             }
+            RunLoop.main.add(timer, forMode: .common)
+            systemRingTimer = timer
         } else {
             let chosenName = soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) ?? "trrn_ring.wav"
             if let url = soundUrl(for: chosenName), FileManager.default.fileExists(atPath: url.path),
@@ -769,6 +865,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
     }
 
     func stopRingtone() {
+        isRinging = false
         volumeObservation?.invalidate()
         volumeObservation = nil
         ringPlayer?.stop()
@@ -815,13 +912,23 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAu
         content.userInfo = ["route": "call"]
 
         let req = UNNotificationRequest(identifier: "incoming-call-active", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        let center = UNUserNotificationCenter.current()
+        center.add(req)
+
+        // Schedule repeating reminders while ringing so even if the banner is minimized/swiped,
+        // the iPhone keeps ringing and buzzing until the call is answered, declined, or ended.
+        for idx in 1...4 {
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: Double(idx) * 5.5, repeats: false)
+            let reminder = UNNotificationRequest(identifier: "incoming-call-active-\(idx)", content: content, trigger: trigger)
+            center.add(reminder)
+        }
     }
 
     func clearIncomingCallNotification() {
+        let ids = ["incoming-call-active", "incoming-call-active-1", "incoming-call-active-2", "incoming-call-active-3", "incoming-call-active-4"]
         let center = UNUserNotificationCenter.current()
-        center.removeDeliveredNotifications(withIdentifiers: ["incoming-call-active"])
-        center.removePendingNotificationRequests(withIdentifiers: ["incoming-call-active"])
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 
     func notifyMissedCall(caller: String, simLabel: String, badgeCount: Int = 0) {

@@ -15,6 +15,7 @@ object TrrnConstants {
     const val WS_PORT = 47800
     const val UDP_PORT = 47804
     const val UDP_DISCOVERY_PORT = 47805
+    const val SCREEN_MIRROR_PORT = 47806
     const val MDNS_SERVICE_TYPE = "_trrn._tcp."
     const val PROTOCOL_VERSION = 1
 
@@ -228,6 +229,8 @@ data class SignalingEnvelope(
     val mobileDataEnabled: Boolean? = null,
     val dataSimSlot: Int? = null,
     val hotspotEnabled: Boolean? = null,
+    val hotspotSsid: String? = null,
+    val hotspotPassword: String? = null,
     val wifiEnabled: Boolean? = null,
     val bluetoothEnabled: Boolean? = null,
     val airplaneModeEnabled: Boolean? = null,
@@ -240,6 +243,7 @@ data class SignalingEnvelope(
     val controlValue: String? = null,
     val screenQuality: String? = null, // "smooth", "balanced", "saver"
     val mirrorActive: Boolean? = null,
+    val mirrorPort: Int? = null,
     val screenWidth: Int? = null,
     val screenHeight: Int? = null,
     val touchAction: String? = null, // "tap", "swipe", "long_press"

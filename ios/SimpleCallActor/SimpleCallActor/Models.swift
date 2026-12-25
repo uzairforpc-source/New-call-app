@@ -10,6 +10,7 @@ enum ActorConstants {
     static let wsPort: UInt16 = 47800
     static let udpPort: UInt16 = 47804
     static let udpDiscoveryPort: UInt16 = 47805
+    static let mirrorPort: UInt16 = 47806
     static let mdnsServiceType = "_trrn._tcp"
     static let protocolVersion = 1
     static let sampleRate: Double = 16000
@@ -233,11 +234,11 @@ enum IncomingVibratePattern: String, CaseIterable, Identifiable {
 
     var intervalSec: TimeInterval {
         switch self {
-        case .longCall: return 1.55
-        case .classic: return 2.0
-        case .heartbeat: return 1.8
-        case .rapid: return 1.2
-        case .gentle: return 2.6
+        case .longCall: return 1.3
+        case .classic: return 1.6
+        case .heartbeat: return 1.4
+        case .rapid: return 0.95
+        case .gentle: return 2.1
         }
     }
 }
@@ -324,6 +325,8 @@ struct SignalingEnvelope: Codable {
     var mobileDataEnabled: Bool? = nil
     var dataSimSlot: Int? = nil
     var hotspotEnabled: Bool? = nil
+    var hotspotSsid: String? = nil
+    var hotspotPassword: String? = nil
     var wifiEnabled: Bool? = nil
     var bluetoothEnabled: Bool? = nil
     var airplaneModeEnabled: Bool? = nil
@@ -336,6 +339,7 @@ struct SignalingEnvelope: Codable {
     var controlValue: String? = nil
     var screenQuality: String? = nil
     var mirrorActive: Bool? = nil
+    var mirrorPort: Int? = nil
     var screenWidth: Int? = nil
     var screenHeight: Int? = nil
     var touchAction: String? = nil
@@ -590,6 +594,8 @@ struct RemoteDeviceState: Equatable {
     var mobileDataEnabled: Bool = false
     var dataSimSlot: Int = 0
     var hotspotEnabled: Bool = false
+    var hotspotSsid: String = ""
+    var hotspotPassword: String = ""
     var wifiEnabled: Bool = false
     var bluetoothEnabled: Bool = false
     var airplaneModeEnabled: Bool = false
@@ -599,6 +605,7 @@ struct RemoteDeviceState: Equatable {
     var batteryCharging: Bool = false
     var screenOn: Bool = true
     var lastStatusMessage: String? = nil
+    var lastStatusOk: Bool = true
     var lastUpdatedAt: Date? = nil
 }
 

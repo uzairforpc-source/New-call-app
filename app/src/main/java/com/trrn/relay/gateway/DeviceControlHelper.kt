@@ -20,6 +20,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicBoolean
@@ -40,8 +41,8 @@ data class DeviceControlSnapshot(
 )
 
 /**
- * Executes real Android device controls (with root fallback on rooted devices)
- * for the iPhone Control tab.
+ * Executes real Android device controls (using privileged APIs + TrrnRootBridge UID 0 app_process
+ * + root shell fallbacks) and verifies the actual post-toggle state for the iPhone Control tab.
  */
 object DeviceControlHelper {
     private val torchEnabled = AtomicBoolean(false)
@@ -102,14 +103,14 @@ object DeviceControlHelper {
         // Default data SIM slot
         val dataSlot = resolveActiveDataSimSlot(appCtx)
 
-        // Mobile data
+        // Mobile data (real TelephonyManager state first, then settings fallback)
         val mobileData = resolveMobileDataEnabled(appCtx, dataSlot)
 
         // Wi-Fi
         val wifiMgr = appCtx.getSystemService(WifiManager::class.java)
         val wifiOn = runCatching { wifiMgr?.isWifiEnabled == true }.getOrDefault(false)
 
-        // Hotspot
+        // Hotspot (live SoftAP interface check first)
         val hotspotOn = resolveHotspotEnabled(wifiMgr)
 
         // Bluetooth
@@ -151,58 +152,52 @@ object DeviceControlHelper {
         val appCtx = context.applicationContext
         val boolVal = value?.equals("true", ignoreCase = true) == true
         return when (action.lowercase()) {
-            "mobile_data" -> {
-                val cmd = if (boolVal) "svc data enable" else "svc data disable"
-                val ok = runRoot(cmd)
-                if (ok) true to (if (boolVal) "Mobile data turned ON" else "Mobile data turned OFF")
-                else false to "Root permission needed to toggle mobile data."
-            }
-            "data_sim" -> {
-                val slot = (value?.toIntOrNull() ?: 0).coerceIn(0, 1)
-                val subId = findSubIdForSlot(appCtx, slot)
-                if (subId == null) {
-                    false to "SIM ${slot + 1} is not ready."
-                } else {
-                    val cmd = buildString {
-                        append("settings put global multi_sim_data_call $subId; ")
-                        append("settings put global multi_sim_data_call_sub $subId; ")
-                        append("settings put global mobile_data$subId 1; ")
-                        append("settings put global mobile_data 1")
-                    }
-                    val ok = runRoot(cmd)
-                    // Also trigger native reflection if privileged, harmless if denied
-                    runCatching {
-                        val sm = appCtx.getSystemService(SubscriptionManager::class.java)
-                        val m = sm?.javaClass?.getMethod("setDefaultDataSubId", Int::class.javaPrimitiveType)
-                        m?.invoke(sm, subId)
-                    }
-                    if (ok) true to "Switched data preference to SIM ${slot + 1}."
-                    else false to "Could not switch data SIM (root required)."
-                }
-            }
+            "mobile_data" -> executeMobileDataToggle(appCtx, boolVal)
+            "data_sim" -> executeDataSimSwitch(appCtx, (value?.toIntOrNull() ?: 0).coerceIn(0, 1))
             "hotspot" -> {
                 val ok = toggleHotspot(appCtx, boolVal)
-                if (ok) true to (if (boolVal) "Hotspot turned ON" else "Hotspot turned OFF")
-                else false to "Hotspot toggle blocked by ROM — open Hotspot settings on Android."
+                Thread.sleep(500L)
+                val verified = resolveHotspotEnabled(appCtx.getSystemService(WifiManager::class.java))
+                if (ok || verified == boolVal) {
+                    true to (if (verified) "Hotspot turned ON" else "Hotspot turned OFF")
+                } else {
+                    false to "Hotspot toggle blocked by ROM — open Hotspot settings on Android."
+                }
             }
             "wifi" -> {
-                val ok = runRoot(if (boolVal) "svc wifi enable" else "svc wifi disable")
-                if (ok) true to (if (boolVal) "Wi-Fi turned ON" else "Wi-Fi turned OFF")
+                val cmd = if (boolVal) {
+                    "cmd wifi set-wifi-enabled enabled 2>/dev/null || svc wifi enable"
+                } else {
+                    "cmd wifi set-wifi-enabled disabled 2>/dev/null || svc wifi disable"
+                }
+                val ok = runRoot(cmd)
+                Thread.sleep(350L)
+                val verified = runCatching { appCtx.getSystemService(WifiManager::class.java)?.isWifiEnabled == true }.getOrDefault(false)
+                if (ok || verified == boolVal) true to (if (verified) "Wi-Fi turned ON" else "Wi-Fi turned OFF")
                 else false to "Root permission needed to toggle Wi-Fi."
             }
             "bluetooth" -> {
-                val ok = runRoot(if (boolVal) "svc bluetooth enable" else "svc bluetooth disable")
-                if (ok) true to (if (boolVal) "Bluetooth turned ON" else "Bluetooth turned OFF")
+                val cmd = if (boolVal) {
+                    "cmd bluetooth_manager enable 2>/dev/null || svc bluetooth enable"
+                } else {
+                    "cmd bluetooth_manager disable 2>/dev/null || svc bluetooth disable"
+                }
+                val ok = runRoot(cmd)
+                Thread.sleep(350L)
+                val verified = runCatching { appCtx.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true }.getOrDefault(false)
+                if (ok || verified == boolVal) true to (if (verified) "Bluetooth turned ON" else "Bluetooth turned OFF")
                 else false to "Root permission needed to toggle Bluetooth."
             }
             "airplane_mode" -> {
                 val cmd = if (boolVal) {
-                    "cmd connectivity airplane-mode enable || (settings put global airplane_mode_on 1 && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true)"
+                    "cmd connectivity airplane-mode enable 2>/dev/null || (settings put global airplane_mode_on 1 && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true)"
                 } else {
-                    "cmd connectivity airplane-mode disable || (settings put global airplane_mode_on 0 && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false)"
+                    "cmd connectivity airplane-mode disable 2>/dev/null || (settings put global airplane_mode_on 0 && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false)"
                 }
                 val ok = runRoot(cmd)
-                if (ok) true to (if (boolVal) "Airplane mode ON" else "Airplane mode OFF")
+                Thread.sleep(350L)
+                val verified = runCatching { Settings.Global.getInt(appCtx.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1 }.getOrDefault(false)
+                if (ok || verified == boolVal) true to (if (verified) "Airplane mode ON" else "Airplane mode OFF")
                 else false to "Could not toggle Airplane mode."
             }
             "flashlight" -> {
@@ -232,13 +227,6 @@ object DeviceControlHelper {
                     "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
                     else -> AudioManager.RINGER_MODE_NORMAL
                 }
-                val rootMode = when (targetMode) {
-                    AudioManager.RINGER_MODE_SILENT -> "0"
-                    AudioManager.RINGER_MODE_VIBRATE -> "1"
-                    else -> "2"
-                }
-
-                // Clear or set DND cleanly via root because Android blocks/keeps DND on silent <-> ring transitions
                 val rootCmd = when (targetMode) {
                     AudioManager.RINGER_MODE_SILENT ->
                         "cmd audio set-ringer-mode 0 2>/dev/null || settings put global mode_ringer 0; " +
@@ -265,7 +253,7 @@ object DeviceControlHelper {
                 if (rootOk || directMatch) {
                     true to "Ringer set to $targetName."
                 } else {
-                    false to "Root or Do Not Disturb permission needed to change ringer mode ($rootMode)."
+                    false to "Root or Do Not Disturb permission needed to change ringer mode."
                 }
             }
             "find_phone" -> {
@@ -273,16 +261,135 @@ object DeviceControlHelper {
                 true to "Ringing & vibrating Android phone for 4 seconds."
             }
             "screen_lock" -> {
-                val ok = runRoot("input keyevent 223") // KEYCODE_SLEEP (never toggles screen on if already off)
+                val ok = runRoot("input keyevent 223")
                 if (ok) true to "Android screen locked."
                 else false to "Root permission needed to lock screen."
             }
             "screen_wake" -> {
-                val ok = runRoot("input keyevent 224") // KEYCODE_WAKEUP
+                val ok = runRoot("input keyevent 224")
                 if (ok) true to "Android screen turned ON."
                 else false to "Root permission needed to wake screen."
             }
             else -> false to "Unknown control action: $action"
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun executeMobileDataToggle(appCtx: Context, enable: Boolean): Pair<Boolean, String> {
+        val dataSlot = resolveActiveDataSimSlot(appCtx)
+        val subId = findSubIdForSlot(appCtx, dataSlot) ?: SubscriptionManager.getDefaultDataSubscriptionId()
+        val valInt = if (enable) 1 else 0
+        val verb = if (enable) "enable" else "disable"
+
+        // 1. Privileged direct API (works when granted MODIFY_PHONE_STATE)
+        if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            runCatching {
+                val tm = appCtx.getSystemService(TelephonyManager::class.java)?.createForSubscriptionId(subId)
+                val mReason = tm?.javaClass?.getMethod(
+                    "setDataEnabledForReason",
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType
+                )
+                if (mReason != null) {
+                    mReason.invoke(tm, 0, enable)
+                } else {
+                    val m = tm?.javaClass?.getMethod("setDataEnabled", Boolean::class.javaPrimitiveType)
+                    m?.invoke(tm, enable)
+                }
+            }
+        }
+
+        // 2. Privileged UID 0 ITelephony binder call via TrrnRootBridge (works across Android 8-15 & MediaTek!)
+        val bridgeOk = if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            TrrnRootBridgeClient.setMobileDataEnabled(appCtx, subId, enable).first
+        } else {
+            false
+        }
+
+        // 3. Canonical Android 14 shell commands + global settings mirror (MTK reads both mobile_data & mobile_data<subId>)
+        val cmd = buildString {
+            append("cmd phone data $verb 2>/dev/null || true; ")
+            append("svc data $verb 2>/dev/null || true; ")
+            append("settings put global mobile_data $valInt 2>/dev/null || true")
+            if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                append("; settings put global mobile_data$subId $valInt 2>/dev/null || true")
+            }
+            // Mirror per-slot setting on dual-SIM ROMs
+            if (dataSlot in 0..1) {
+                append("; settings put global mobile_data_slot$dataSlot $valInt 2>/dev/null || true")
+            }
+        }
+        val shellOk = runRoot(cmd)
+
+        // Wait briefly for baseband/TelephonyRegistry to reflect the real toggle
+        Thread.sleep(450L)
+        val actual = resolveMobileDataEnabled(appCtx, dataSlot)
+        return if (actual == enable) {
+            true to (if (enable) "Mobile data turned ON" else "Mobile data turned OFF")
+        } else if (bridgeOk || shellOk) {
+            // Re-check once more in case MediaTek RIL takes an extra beat
+            Thread.sleep(400L)
+            val recheck = resolveMobileDataEnabled(appCtx, dataSlot)
+            if (recheck == enable) {
+                true to (if (enable) "Mobile data turned ON" else "Mobile data turned OFF")
+            } else {
+                false to "Mobile data command ran, but Android kept it ${if (recheck) "ON" else "OFF"}."
+            }
+        } else {
+            false to "Root permission needed to toggle mobile data."
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun executeDataSimSwitch(appCtx: Context, slot: Int): Pair<Boolean, String> {
+        val subId = findSubIdForSlot(appCtx, slot)
+            ?: return false to "SIM ${slot + 1} is not ready."
+
+        // Preserve whether mobile data was ON before switching SIM so toggling SIM doesn't lose data state
+        val curSlot = resolveActiveDataSimSlot(appCtx)
+        val wasDataOn = resolveMobileDataEnabled(appCtx, curSlot)
+
+        // 1. Privileged UID 0 ISub.setDefaultDataSubId(subId) — the REAL switch on Android 8-15 & MediaTek!
+        val (bridgeOk, bridgeOut) = TrrnRootBridgeClient.setDefaultDataSubId(appCtx, subId)
+
+        // 2. Also attempt in-process reflection if app holds MODIFY_PHONE_STATE
+        val reflectOk = runCatching {
+            val sm = appCtx.getSystemService(SubscriptionManager::class.java) ?: return@runCatching false
+            val m = sm.javaClass.getMethod("setDefaultDataSubId", Int::class.javaPrimitiveType)
+            m.invoke(sm, subId)
+            true
+        }.getOrDefault(false)
+
+        // 3. Mirror global settings keys used by MediaTek/Transsion Settings UI
+        val otherSubId = findSubIdForSlot(appCtx, if (slot == 0) 1 else 0)
+        val cmd = buildString {
+            append("settings put global multi_sim_data_call $subId 2>/dev/null || true; ")
+            append("settings put global multi_sim_data_call_sub $subId 2>/dev/null || true; ")
+            append("settings put global multi_sim_data_slot $slot 2>/dev/null || true")
+            if (wasDataOn) {
+                append("; settings put global mobile_data$subId 1 2>/dev/null || true; ")
+                append("settings put global mobile_data 1 2>/dev/null || true; ")
+                append("cmd phone data enable 2>/dev/null || true")
+                if (otherSubId != null && otherSubId != subId) {
+                    append("; settings put global mobile_data$otherSubId 0 2>/dev/null || true")
+                }
+            }
+        }
+        val shellOk = runRoot(cmd)
+
+        // Allow SubscriptionController to propagate the new default data subId
+        Thread.sleep(500L)
+        var verifiedSlot = resolveActiveDataSimSlot(appCtx)
+        if (verifiedSlot != slot) {
+            Thread.sleep(450L)
+            verifiedSlot = resolveActiveDataSimSlot(appCtx)
+        }
+        return if (verifiedSlot == slot) {
+            true to "Switched data SIM to SIM ${slot + 1}."
+        } else if (bridgeOk || reflectOk || shellOk) {
+            false to "Data SIM switch requested (${bridgeOut.ifBlank { "check root" }}), still on SIM ${verifiedSlot + 1}."
+        } else {
+            false to "Could not switch data SIM (root required)."
         }
     }
 
@@ -311,13 +418,28 @@ object DeviceControlHelper {
                     .firstOrNull { it.subscriptionId == raw }?.simSlotIndex
                 if (slot != null && slot in 0..1) return slot
             }
+            val rawSlot = Settings.Global.getInt(context.contentResolver, "multi_sim_data_slot", -1)
+            if (rawSlot in 0..1) return rawSlot
             0
         }.getOrDefault(0)
     }
 
+    @SuppressLint("MissingPermission")
     private fun resolveMobileDataEnabled(context: Context, dataSlot: Int): Boolean {
-        val subId = findSubIdForSlot(context, dataSlot)
-        if (subId != null) {
+        val subId = findSubIdForSlot(context, dataSlot) ?: SubscriptionManager.getDefaultDataSubscriptionId()
+        // 1. Authoritative TelephonyManager check for the active data subscription
+        if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            val tmState = runCatching {
+                val tm = context.getSystemService(TelephonyManager::class.java)?.createForSubscriptionId(subId)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    tm?.isDataEnabled
+                } else {
+                    val m = tm?.javaClass?.getMethod("getDataEnabled")
+                    m?.invoke(tm) as? Boolean
+                }
+            }.getOrNull()
+            if (tmState != null) return tmState
+
             val bySub = runCatching {
                 Settings.Global.getInt(context.contentResolver, "mobile_data$subId", -1)
             }.getOrDefault(-1)
@@ -329,53 +451,44 @@ object DeviceControlHelper {
     }
 
     private fun resolveHotspotEnabled(wifiMgr: WifiManager?): Boolean {
+        if (ActualChecklistHelper.isHotspotActive()) return true
+
         val viaReflection = runCatching {
             val m = wifiMgr?.javaClass?.getMethod("isWifiApEnabled")
             m?.invoke(wifiMgr) as? Boolean
         }.getOrNull()
-        if (viaReflection != null) return viaReflection
+        if (viaReflection == true) return true
 
         val viaState = runCatching {
             val m = wifiMgr?.javaClass?.getMethod("getWifiApState")
             val state = m?.invoke(wifiMgr) as? Int ?: return@runCatching null
-            // WIFI_AP_STATE_ENABLING = 12, WIFI_AP_STATE_ENABLED = 13
             state == 12 || state == 13
         }.getOrNull()
-        if (viaState != null) return viaState
+        if (viaState == true) return true
 
         val out = runRootOutput("dumpsys wifi | grep -m 1 -E 'SoftApManager|curState=Started|mSoftApState' || true")
         return out.contains("Started", ignoreCase = true) || out.contains("ENABLED", ignoreCase = true)
     }
 
     private fun toggleHotspot(context: Context, enable: Boolean): Boolean {
-        // 1. Try privileged ConnectivityManager.startTethering / stopTethering via reflection
-        val viaConnMgr = runCatching {
-            val cm = context.getSystemService("connectivity") ?: return@runCatching false
-            if (enable) {
-                val cbClass = Class.forName("android.net.ConnectivityManager\$OnStartTetheringCallback")
-                val m = cm.javaClass.getMethod(
-                    "startTethering",
-                    Int::class.javaPrimitiveType,
-                    Boolean::class.javaPrimitiveType,
-                    cbClass
-                )
-                m.invoke(cm, 0, false, null)
-                true
-            } else {
-                val m = cm.javaClass.getMethod("stopTethering", Int::class.javaPrimitiveType)
-                m.invoke(cm, 0)
-                true
+        if (enable) {
+            // 1. Canonical Android 11-15 tethering shell command (preserves user SSID/password + NAT)
+            if (runRoot("settings put global soft_ap_timeout_enabled 0 2>/dev/null || true; cmd connectivity start-tethering wifi 2>/dev/null")) {
+                Thread.sleep(600L)
+                if (ActualChecklistHelper.isHotspotActive()) return true
             }
-        }.getOrDefault(false)
-        if (viaConnMgr) return true
-
-        // 2. Fallback via root binder calls / cmd wifi for Android 14
-        val cmd = if (enable) {
-            "service call tethering 4 i32 0 2>/dev/null || service call wifi 47 2>/dev/null"
+            // 2. Privileged UID 0 app_process bridge
+            if (TrrnRootBridgeClient.setHotspot(context, true)) {
+                return true
+            }
+            // 3. SoftAP fallback
+            val out = runRootOutput("cmd wifi start-softap 'SimpleCall-Hotspot' open 2>/dev/null || true")
+            return out.contains("started", ignoreCase = true) || out.contains("success", ignoreCase = true) || ActualChecklistHelper.isHotspotActive()
         } else {
-            "service call tethering 5 i32 0 2>/dev/null || service call wifi 49 2>/dev/null"
+            val ok = runRoot("cmd connectivity stop-tethering wifi 2>/dev/null; cmd wifi stop-softap 2>/dev/null")
+            val bridgeOk = TrrnRootBridgeClient.setHotspot(context, false)
+            return ok || bridgeOk
         }
-        return runRoot(cmd)
     }
 
     private fun playFindMyPhoneAlert(context: Context) {
@@ -411,69 +524,13 @@ object DeviceControlHelper {
         }
     }
 
-    private val rootShellLock = Any()
-    @Volatile private var persistentSuProcess: Process? = null
-    @Volatile private var persistentSuWriter: java.io.BufferedWriter? = null
-    @Volatile private var persistentSuReader: BufferedReader? = null
-
     private fun runRoot(command: String): Boolean {
-        synchronized(rootShellLock) {
-            val fast = runPersistentRoot(command)
-            if (fast != null) return fast == 0
-        }
-        return runCatching {
-            val proc = ProcessBuilder("su", "-c", command)
-                .redirectErrorStream(true)
-                .start()
-            val code = proc.waitFor()
-            code == 0
-        }.getOrDefault(false)
-    }
-
-    private fun runPersistentRoot(command: String): Int? {
-        return runCatching {
-            if (persistentSuProcess == null || persistentSuProcess?.isAlive != true ||
-                persistentSuWriter == null || persistentSuReader == null
-            ) {
-                runCatching { persistentSuProcess?.destroyForcibly() }
-                val proc = ProcessBuilder("su")
-                    .redirectErrorStream(true)
-                    .start()
-                persistentSuProcess = proc
-                persistentSuWriter = java.io.BufferedWriter(java.io.OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
-                persistentSuReader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
-            }
-            val token = "__TRRN_RC_${System.nanoTime()}__"
-            val writer = persistentSuWriter ?: return@runCatching null
-            val reader = persistentSuReader ?: return@runCatching null
-            writer.write("$command\nprintf \"$token:%s\\n\" \"\$?\"\n")
-            writer.flush()
-            while (true) {
-                val line = reader.readLine() ?: throw java.io.EOFException("su closed")
-                val idx = line.indexOf("$token:")
-                if (idx >= 0) {
-                    return@runCatching line.substring(idx + token.length + 1).trim().toIntOrNull() ?: 0
-                }
-            }
-            @Suppress("UNREACHABLE_CODE")
-            null
-        }.getOrElse {
-            runCatching { persistentSuProcess?.destroyForcibly() }
-            persistentSuProcess = null
-            persistentSuWriter = null
-            persistentSuReader = null
-            null
-        }
+        if (!RootShell.hasRoot()) return false
+        return RootShell.exec(command, timeoutMs = 8_000L).ok
     }
 
     private fun runRootOutput(command: String): String {
-        return runCatching {
-            val proc = ProcessBuilder("su", "-c", command)
-                .redirectErrorStream(true)
-                .start()
-            val text = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            proc.waitFor()
-            text
-        }.getOrDefault("")
+        if (!RootShell.hasRoot()) return ""
+        return RootShell.exec(command, timeoutMs = 8_000L).output
     }
 }
