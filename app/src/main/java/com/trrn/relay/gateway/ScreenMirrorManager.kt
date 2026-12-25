@@ -391,22 +391,21 @@ class ScreenMirrorManager(
             q.bitrateBps.toString(),
             q.targetFps.toString()
         )
-        var proc: Process? = null
         var emittedAnyFrame = false
         var announced = false
         val startedAt = System.currentTimeMillis()
         try {
-            proc = ProcessBuilder("su", "-c", cmd)
+            val started = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(false)
                 .start()
-            bridgeProcess = proc
-            bridgeWriter = OutputStreamWriter(proc.outputStream, Charsets.UTF_8)
+            bridgeProcess = started
+            bridgeWriter = OutputStreamWriter(started.outputStream, Charsets.UTF_8)
             bridgeActive.set(true)
 
             // Drain stderr asynchronously to grab real resolution and avoid blocking the child
             Thread({
                 runCatching {
-                    BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { err ->
+                    BufferedReader(InputStreamReader(started.errorStream, Charsets.UTF_8)).use { err ->
                         while (true) {
                             val line = err.readLine() ?: break
                             if (line.startsWith("READY:")) {
@@ -427,7 +426,7 @@ class ScreenMirrorManager(
                 start()
             }
 
-            val bis = BufferedInputStream(proc.inputStream, 262144)
+            val bis = BufferedInputStream(started.inputStream, 262144)
             val lenBuf = ByteArray(4)
             var loopCount = 0
 
@@ -493,15 +492,14 @@ class ScreenMirrorManager(
 
         var emittedAny = false
         var announced = false
-        var proc: Process? = null
         try {
             val cmd = "screenrecord --output-format=h264 --bit-rate ${q.bitrateBps} --size ${encW}x${encH} --time-limit 175 -"
-            proc = ProcessBuilder("su", "-c", cmd)
+            val started = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(false)
                 .start()
-            captureProcess = proc
+            captureProcess = started
 
-            val bis = BufferedInputStream(proc.inputStream, 262144)
+            val bis = BufferedInputStream(started.inputStream, 262144)
             val buf = ByteArray(65536)
             val acc = ByteArrayOutputStream(131072)
             var spsPpsCache = ByteArray(0)
@@ -676,16 +674,15 @@ class ScreenMirrorManager(
         }
         encodeThread = encThread
 
-        var proc: Process? = null
         var reusableRowBuf = ByteArray(0)
         var pixelPoolA = IntArray(0)
         var pixelPoolB = IntArray(0)
         var usePoolA = true
         try {
-            proc = ProcessBuilder("su").redirectErrorStream(false).start()
-            captureProcess = proc
-            val writer = OutputStreamWriter(proc.outputStream, Charsets.UTF_8)
-            val bis = BufferedInputStream(proc.inputStream, 262144)
+            val started = ProcessBuilder("su").redirectErrorStream(false).start()
+            captureProcess = started
+            val writer = OutputStreamWriter(started.outputStream, Charsets.UTF_8)
+            val bis = BufferedInputStream(started.inputStream, 262144)
 
             writer.write(
                 "BASE_DIR=\"/dev\"\n" +

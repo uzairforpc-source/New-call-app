@@ -42,7 +42,7 @@ class SmartNetworkManager(
     @Volatile private var lastRootSsidCheckMs: Long = 0L
     @Volatile private var lastCredReadMs: Long = 0L
     @Volatile private var cachedHotspotCreds: Pair<String, String>? = null
-    @Volatile private var wakeSignal = AtomicBoolean(false)
+    private val wakeSignal = AtomicBoolean(false)
     private val networkEpoch = AtomicInteger(0)
 
     fun onNetworkChanged() {

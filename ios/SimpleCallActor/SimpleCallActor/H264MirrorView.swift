@@ -57,11 +57,12 @@ final class H264MirrorDecoder {
     }
 
     func enqueueAnnexBFrame(_ data: Data, isKeyframe: Bool = false) {
-        if isKeyframe {
-            lastKeyframeData = data
-        }
         queue.async { [weak self] in
-            self?.decodeAndEnqueue(data)
+            guard let self else { return }
+            if isKeyframe {
+                self.lastKeyframeData = data
+            }
+            self.decodeAndEnqueue(data)
         }
     }
 

@@ -47,8 +47,8 @@ object TrrnRootBridge {
         val ok = try {
             when (args[0]) {
                 "setDataSub" -> {
-                    val subId = args.getOrNull(1)?.toIntOrNull() ?: return fail("ERR: invalid subId")
-                    handleSetDataSub(subId)
+                    val subId = args.getOrNull(1)?.toIntOrNull()
+                    if (subId == null) fail("ERR: invalid subId") else handleSetDataSub(subId)
                 }
                 "setMobileData" -> {
                     val subId = args.getOrNull(1)?.toIntOrNull() ?: -1
@@ -200,7 +200,7 @@ object TrrnRootBridge {
             if (enable) {
                 val cbClass = Class.forName("android.net.ConnectivityManager\$OnStartTetheringCallback")
                 val m = cm.javaClass.getMethod("startTethering", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, cbClass)
-                m.invoke(cm, 0, false, null)
+                m.invoke(cm, *arrayOf<Any?>(0, false, null))
             } else {
                 val m = cm.javaClass.getMethod("stopTethering", Int::class.javaPrimitiveType)
                 m.invoke(cm, 0)
@@ -218,7 +218,7 @@ object TrrnRootBridge {
             if (enable) {
                 val m = wm.javaClass.methods.firstOrNull { it.name == "startTetheredHotspot" && it.parameterTypes.size == 1 }
                 if (m != null) {
-                    m.invoke(wm, null)
+                    m.invoke(wm, *arrayOf<Any?>(null))
                     true
                 } else {
                     false
@@ -251,6 +251,7 @@ object TrrnRootBridge {
             val dmg = Class.forName("android.hardware.display.DisplayManagerGlobal")
             val inst = dmg.getMethod("getInstance").invoke(null)
             val info = dmg.getMethod("getDisplayInfo", Int::class.javaPrimitiveType).invoke(inst, 0)
+                ?: return@runCatching DisplayInfoData(1080, 2400, 0)
             val fW = info.javaClass.getField("logicalWidth").getInt(info)
             val fH = info.javaClass.getField("logicalHeight").getInt(info)
             val fR = runCatching { info.javaClass.getField("rotation").getInt(info) }.getOrDefault(0)
@@ -535,7 +536,8 @@ object TrrnRootBridge {
             val cls = Class.forName("android.hardware.input.InputManagerGlobal")
             val inst = cls.getMethod("getInstance").invoke(null)
             val m = cls.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-            { ev: InputEvent -> (m.invoke(inst, ev, MODE_ASYNC) as? Boolean) ?: true }
+            val fn: (InputEvent) -> Boolean = { ev -> (m.invoke(inst, ev, MODE_ASYNC) as? Boolean) ?: true }
+            fn
         }.getOrNull()
         if (img != null) return img
 
@@ -544,7 +546,8 @@ object TrrnRootBridge {
             val cls = InputManager::class.java
             val inst = cls.getMethod("getInstance").invoke(null)
             val m = cls.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-            { ev: InputEvent -> (m.invoke(inst, ev, MODE_ASYNC) as? Boolean) ?: true }
+            val fn: (InputEvent) -> Boolean = { ev -> (m.invoke(inst, ev, MODE_ASYNC) as? Boolean) ?: true }
+            fn
         }.getOrNull()
     }
 

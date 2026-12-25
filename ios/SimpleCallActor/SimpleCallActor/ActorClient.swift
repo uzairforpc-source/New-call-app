@@ -227,7 +227,7 @@ final class ActorClient: ObservableObject {
     private let mirrorDecodeQueue = DispatchQueue(label: "com.trrn.relay.mirror.decode", qos: .userInteractive)
     private let mirrorTcpQueue = DispatchQueue(label: "com.trrn.relay.mirror.tcp", qos: .userInteractive)
     private var mirrorTcpConn: NWConnection? = nil
-    private var mirrorTcpRecvBuf = Data()
+    private let mirrorTcpBuffer = MirrorTcpFrameBuffer()
     private var mirrorTcpConnected = false
     private let mirrorSeqLock = UnfairLock()
     private var pendingControlOverrides: [String: (reqId: String, expiresAt: Date)] = [:]
@@ -1900,9 +1900,7 @@ final class ActorClient: ObservableObject {
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         mirrorTcpConn = conn
         mirrorTcpConnected = false
-        mirrorTcpQueue.async { [weak self] in
-            self?.mirrorTcpRecvBuf.removeAll(keepingCapacity: true)
-        }
+        mirrorTcpBuffer.clear(keepingCapacity: true)
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -1931,32 +1929,25 @@ final class ActorClient: ObservableObject {
         mirrorTcpConnected = false
         mirrorTcpConn?.cancel()
         mirrorTcpConn = nil
-        mirrorTcpQueue.async { [weak self] in
-            self?.mirrorTcpRecvBuf.removeAll(keepingCapacity: false)
-        }
+        mirrorTcpBuffer.clear(keepingCapacity: false)
     }
 
     private func receiveMirrorTcpLoop(conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 131072) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
-                self.mirrorTcpRecvBuf.append(data)
-                while self.mirrorTcpRecvBuf.count >= 4 {
-                    let b0 = Int(self.mirrorTcpRecvBuf[self.mirrorTcpRecvBuf.startIndex])
-                    let b1 = Int(self.mirrorTcpRecvBuf[self.mirrorTcpRecvBuf.startIndex + 1])
-                    let b2 = Int(self.mirrorTcpRecvBuf[self.mirrorTcpRecvBuf.startIndex + 2])
-                    let b3 = Int(self.mirrorTcpRecvBuf[self.mirrorTcpRecvBuf.startIndex + 3])
-                    let packetLen = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-                    if packetLen < 13 || packetLen > 4 * 1024 * 1024 {
-                        self.mirrorTcpRecvBuf.removeAll()
-                        conn.cancel()
-                        return
+                let (packets, invalid) = self.mirrorTcpBuffer.appendAndDrain(data)
+                if invalid {
+                    conn.cancel()
+                    return
+                }
+                if !packets.isEmpty {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        for packet in packets {
+                            self.handleIncomingBinary(packet)
+                        }
                     }
-                    guard self.mirrorTcpRecvBuf.count >= 4 + packetLen else { break }
-                    let pktStart = self.mirrorTcpRecvBuf.startIndex + 4
-                    let packet = self.mirrorTcpRecvBuf.subdata(in: pktStart..<(pktStart + packetLen))
-                    self.mirrorTcpRecvBuf.removeSubrange(self.mirrorTcpRecvBuf.startIndex..<(pktStart + packetLen))
-                    self.handleIncomingBinary(packet)
                 }
             }
             if isComplete || error != nil {
@@ -4712,6 +4703,37 @@ final class UnfairLock: @unchecked Sendable {
 /// Tuned for click-free fluent Wi-Fi calls: 80ms cushion, 8-slot out-of-order reordering,
 /// Opus PLC + 3ms crossfaded splice smoothing, continuous slew-limited speech gain, and
 /// gentle noise expansion between words (eliminates "kt ktt" threshold & boundary clicks).
+final class MirrorTcpFrameBuffer: @unchecked Sendable {
+    private let lock = UnfairLock()
+    private var buf = Data()
+
+    func clear(keepingCapacity: Bool) {
+        lock.lock()
+        buf.removeAll(keepingCapacity: keepingCapacity)
+        lock.unlock()
+    }
+
+    func appendAndDrain(_ data: Data) -> (packets: [Data], invalid: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        buf.append(data)
+        var packets: [Data] = []
+        while buf.count >= 4 {
+            let s = buf.startIndex
+            let packetLen = (Int(buf[s]) << 24) | (Int(buf[s + 1]) << 16) | (Int(buf[s + 2]) << 8) | Int(buf[s + 3])
+            if packetLen < 13 || packetLen > 4 * 1024 * 1024 {
+                buf.removeAll()
+                return (packets, true)
+            }
+            guard buf.count >= 4 + packetLen else { break }
+            let pktStart = s + 4
+            packets.append(buf.subdata(in: pktStart..<(pktStart + packetLen)))
+            buf.removeSubrange(s..<(pktStart + packetLen))
+        }
+        return (packets, false)
+    }
+}
+
 final class PcmJitterRingBuffer: @unchecked Sendable {
     private let lock = UnfairLock()
     private let capacity: Int
