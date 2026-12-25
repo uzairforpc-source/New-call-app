@@ -12,6 +12,9 @@ struct IosControlView: View {
     @State private var selectedMirrorQuality = "smooth"
     @State private var showScreenMirror = false
     @State private var showApkImporter = false
+    @State private var showChipReportExporter = false
+    @State private var chipReportDoc = PlainTextDocument()
+    @State private var chipReportFilename = "SimpleCall-Chip-Report.txt"
 
     private var apkPickerContentTypes: [UTType] {
         var types: [UTType] = [.zip, .data]
@@ -396,6 +399,141 @@ struct IosControlView: View {
                     Text("Package: \(info.packageName)\nNew: v\(info.versionName) (Build \(info.versionCode))\(curLine)\nSize: \(sizeMb)\n\nAndroid will install silently and reconnect automatically in a few seconds.")
                 }
 
+                // Dedicated Audio Chip Diagnostics & Files (.txt) Exporter
+                Section(
+                    header: Text("Audio Chip Diagnostics"),
+                    footer: Text("Fetches a read-only report of Android's audio chip, SmartPA drivers, I2C devices, ASoc DAPM power widgets, full tinymix/amixer switches, vendor XML configs, and HAL state. Save the combined .txt report to iPhone Files to share for exact internal-speaker mute fixes.")
+                ) {
+                    if client.audioChipIdleSnapshot != nil || client.audioChipInCallSnapshot != nil {
+                        HStack(spacing: 10) {
+                            if let idle = client.audioChipIdleSnapshot {
+                                Label(
+                                    "Idle ✓ (\(formattedByteSize(idle.totalBytes)))",
+                                    systemImage: "checkmark.circle.fill"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(accentGreen)
+                            }
+                            if let live = client.audioChipInCallSnapshot {
+                                Label(
+                                    "In-Call ✓ (\(formattedByteSize(live.totalBytes)))",
+                                    systemImage: "phone.fill.connection"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(accentGreen)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if client.audioChipPromptDuringCall && client.audioChipInCallSnapshot == nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Capture Active Call Routing Too", systemImage: "waveform.path.ecg")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.orange)
+                            Text("Android was idle during Part 1. Make or answer a brief test call, then tap below so speaker/SmartPA switches that turn ON during a call are automatically diffed.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Button {
+                        CallHaptics.controlTap()
+                        client.requestAudioChipDiagnostics(captureTag: "auto")
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label(
+                                client.audioChipFetching ? "Fetching Audio Chip Data..." : "Fetch Audio Chip Report",
+                                systemImage: "cpu.fill"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accentGreen)
+                    .disabled(!isConnected || client.audioChipFetching)
+
+                    if client.audioChipIdleSnapshot != nil && client.audioChipInCallSnapshot == nil {
+                        Button {
+                            CallHaptics.controlTap()
+                            client.requestAudioChipDiagnostics(captureTag: "in_call")
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Label("Capture During-Call Snapshot", systemImage: "phone.badge.waveform.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .disabled(!isConnected || client.audioChipFetching)
+                    }
+
+                    if client.audioChipIdleSnapshot != nil || client.audioChipInCallSnapshot != nil {
+                        Button {
+                            CallHaptics.controlTap()
+                            chipReportDoc = client.buildAudioChipReportDocument()
+                            chipReportFilename = client.suggestedAudioChipReportFilename()
+                            showChipReportExporter = true
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Label("Save Report to Files (.txt)", systemImage: "square.and.arrow.down.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.blue)
+                        .disabled(client.audioChipFetching)
+
+                        Button(role: .destructive) {
+                            CallHaptics.controlTap()
+                            client.resetAudioChipDiagnostics()
+                        } label: {
+                            Label("Reset Snapshots", systemImage: "trash")
+                                .font(.caption)
+                        }
+                        .disabled(client.audioChipFetching)
+                    }
+
+                    if client.audioChipFetching {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: client.audioChipFetchProgress, total: 1.0)
+                                .tint(accentGreen)
+                            Text("\(Int(client.audioChipFetchProgress * 100))% received")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if let status = client.audioChipStatusMessage, !status.isEmpty {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundColor(client.audioChipError ? .red : .secondary)
+                    }
+                }
+                .fileExporter(
+                    isPresented: $showChipReportExporter,
+                    document: chipReportDoc,
+                    contentType: .plainText,
+                    defaultFilename: chipReportFilename
+                ) { result in
+                    switch result {
+                    case .success:
+                        client.audioChipError = false
+                        client.audioChipStatusMessage = "Saved \(chipReportFilename) to Files."
+                    case .failure(let error):
+                        client.audioChipError = true
+                        client.audioChipStatusMessage = "Could not save report: \(error.localizedDescription)"
+                    }
+                }
+
                 // Screen Mirror & Remote Control (last section, with precautions)
                 Section(
                     header: Text("Screen Mirror & Control"),
@@ -490,6 +628,13 @@ struct IosControlView: View {
         let f = DateFormatter()
         f.timeStyle = .short
         return f.string(from: Date())
+    }
+
+    private func formattedByteSize(_ bytes: Int) -> String {
+        if bytes >= 1024 * 1024 {
+            return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+        }
+        return String(format: "%.0f KB", max(1.0, Double(bytes) / 1024.0))
     }
 }
 

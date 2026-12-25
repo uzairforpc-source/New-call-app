@@ -444,8 +444,8 @@ struct AndroidMobileDataControlWidget: ControlWidget {
                 "Android Data",
                 isOn: isOn,
                 action: SetAndroidDataIntent()
-            ) {
-                Label(isOn ? "Data ON" : "Data OFF", systemImage: "antenna.radiowaves.left.and.right")
+            ) { toggled in
+                Label(toggled ? "Data ON" : "Data OFF", systemImage: "antenna.radiowaves.left.and.right")
             }
         }
         .displayName("Android Mobile Data")

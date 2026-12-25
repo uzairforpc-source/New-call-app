@@ -279,7 +279,7 @@ enum SharedWidgetStore {
             WidgetCenter.shared.reloadTimelines(ofKind: "AndroidAllControlsWidget")
             WidgetCenter.shared.reloadTimelines(ofKind: "AndroidSingleControlWidget")
             #if compiler(>=6.0)
-            if #available(iOS 18.0, *) {
+            if #available(iOS 18.0, iOSApplicationExtension 18.0, *) {
                 ControlCenter.shared.reloadControls(ofKind: "AndroidMobileDataControlWidget")
             }
             #endif

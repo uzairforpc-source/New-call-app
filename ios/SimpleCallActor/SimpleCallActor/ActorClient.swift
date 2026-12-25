@@ -206,12 +206,22 @@ final class ActorClient: ObservableObject {
     @Published var apkUpdateStatus: String? = nil
     @Published var apkUpdateError: Bool = false
     @Published var stagedApkUpdate: StagedApkUpdateInfo? = nil
+    @Published var audioChipIdleSnapshot: AudioChipSnapshot? = nil
+    @Published var audioChipInCallSnapshot: AudioChipSnapshot? = nil
+    @Published var audioChipFetching: Bool = false
+    @Published var audioChipFetchProgress: Double = 0
+    @Published var audioChipStatusMessage: String? = nil
+    @Published var audioChipError: Bool = false
+    @Published var audioChipPromptDuringCall: Bool = false
     private var mirrorFrameTimestamps: [CFAbsoluteTime] = []
     private var mirrorHighestDecodedSeq: UInt32 = 0
     private var mirrorLatestIncomingSeq: UInt32 = 0
     private let mirrorDecodeQueue = DispatchQueue(label: "com.trrn.relay.mirror.decode", qos: .userInteractive)
     private let mirrorSeqLock = UnfairLock()
     private var apkUploadTask: Task<Void, Never>? = nil
+    private var audioChipActiveRequestId: String? = nil
+    private var audioChipChunkBuffer: [Int: String] = [:]
+    private var audioChipTimeoutTask: Task<Void, Never>? = nil
 
     var isInCall: Bool {
         callState == .dialing || callState == .ringing || callState == .active
@@ -779,8 +789,9 @@ final class ActorClient: ObservableObject {
                     }
                 } else {
                     Task {
+                        let content = ActivityContent(state: state, staleDate: nil)
                         for act in existing {
-                            await act.update(using: state)
+                            await act.update(content)
                         }
                     }
                 }
@@ -788,7 +799,7 @@ final class ActorClient: ObservableObject {
                 let existing = Activity<AndroidDataAttributes>.activities
                 Task {
                     for act in existing {
-                        await act.end(dismissalPolicy: .immediate)
+                        await act.end(nil, dismissalPolicy: .immediate)
                     }
                 }
                 remoteDeviceState.lastStatusMessage = "Notification Panel Data Toggle hidden."
@@ -804,8 +815,9 @@ final class ActorClient: ObservableObject {
             guard !existing.isEmpty else { return }
             let state = currentLiveActivityState()
             Task {
+                let content = ActivityContent(state: state, staleDate: nil)
                 for act in existing {
-                    await act.update(using: state)
+                    await act.update(content)
                 }
             }
         }
@@ -1518,6 +1530,144 @@ final class ActorClient: ObservableObject {
                 requestId: UUID().uuidString
             )
         )
+    }
+
+    // MARK: - Audio Chip Diagnostics Fetch & Combined Export
+
+    func requestAudioChipDiagnostics(captureTag: String = "auto") {
+        guard connectionState == .connected && isSocketAlive else {
+            audioChipError = true
+            audioChipStatusMessage = "Connect to your Android phone first."
+            return
+        }
+        let reqId = UUID().uuidString
+        audioChipActiveRequestId = reqId
+        audioChipChunkBuffer.removeAll()
+        audioChipFetching = true
+        audioChipFetchProgress = 0.05
+        audioChipError = false
+        audioChipStatusMessage = captureTag == "in_call"
+            ? "Scanning live during-call audio chip & SmartPA state..."
+            : "Inspecting audio chip, SmartPA, mixers, XMLs & HAL..."
+
+        audioChipTimeoutTask?.cancel()
+        audioChipTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 35_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.audioChipFetching, self.audioChipActiveRequestId == reqId else { return }
+                self.audioChipFetching = false
+                self.audioChipActiveRequestId = nil
+                self.audioChipChunkBuffer.removeAll()
+                self.audioChipError = true
+                self.audioChipStatusMessage = "Timed out waiting for Android diagnostics. Make sure your Android app is updated and connected, then retry."
+            }
+        }
+
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "REQUEST_AUDIO_CHIP_DIAGNOSTICS",
+                deviceId: deviceId,
+                requestId: reqId,
+                captureTag: captureTag
+            )
+        )
+    }
+
+    func resetAudioChipDiagnostics() {
+        audioChipTimeoutTask?.cancel()
+        audioChipActiveRequestId = nil
+        audioChipChunkBuffer.removeAll()
+        audioChipFetching = false
+        audioChipFetchProgress = 0
+        audioChipIdleSnapshot = nil
+        audioChipInCallSnapshot = nil
+        audioChipPromptDuringCall = false
+        audioChipError = false
+        audioChipStatusMessage = nil
+    }
+
+    func buildAudioChipReportDocument() -> PlainTextDocument {
+        let combined = AudioChipReportBuilder.buildCombinedReport(
+            idle: audioChipIdleSnapshot,
+            inCall: audioChipInCallSnapshot
+        )
+        return PlainTextDocument(text: combined)
+    }
+
+    func suggestedAudioChipReportFilename() -> String {
+        AudioChipReportBuilder.suggestedFilename(
+            idle: audioChipIdleSnapshot,
+            inCall: audioChipInCallSnapshot
+        )
+    }
+
+    private func handleAudioChipDiagnosticsChunk(_ env: SignalingEnvelope) {
+        guard let reqId = env.requestId, reqId == audioChipActiveRequestId else { return }
+        if env.success == false {
+            audioChipTimeoutTask?.cancel()
+            audioChipFetching = false
+            audioChipActiveRequestId = nil
+            audioChipChunkBuffer.removeAll()
+            audioChipError = true
+            audioChipStatusMessage = env.message ?? "Android could not collect audio chip diagnostics."
+            return
+        }
+
+        let idx = env.diagChunkIndex ?? 0
+        let total = max(1, env.diagTotalChunks ?? 1)
+        let piece = env.diagChunkData ?? ""
+        audioChipChunkBuffer[idx] = piece
+        audioChipFetchProgress = min(0.99, Double(audioChipChunkBuffer.count) / Double(total))
+        if let msg = env.message, !msg.isEmpty {
+            audioChipStatusMessage = msg
+        }
+
+        guard audioChipChunkBuffer.count >= total else { return }
+
+        audioChipTimeoutTask?.cancel()
+        var merged = ""
+        for i in 0..<total {
+            merged.append(audioChipChunkBuffer[i] ?? "")
+        }
+        audioChipChunkBuffer.removeAll()
+        audioChipActiveRequestId = nil
+        audioChipFetching = false
+        audioChipFetchProgress = 1.0
+        audioChipError = false
+
+        let inCall = env.diagInCall ?? false
+        let tag = env.captureTag ?? (inCall ? "in_call" : "idle")
+        let byteCount = env.diagTotalBytes ?? merged.utf8.count
+        let snap = AudioChipSnapshot(
+            captureTag: tag,
+            inCall: inCall,
+            callState: env.diagCallState ?? (inCall ? "ACTIVE" : "IDLE"),
+            model: env.diagModel ?? peerDeviceName,
+            totalBytes: byteCount,
+            mutedSpeakerCount: env.diagMutedSpeakerCount ?? 0,
+            mutedMicCount: env.diagMutedMicCount ?? 0,
+            capturedAt: Date(),
+            reportText: merged
+        )
+
+        if inCall {
+            audioChipInCallSnapshot = snap
+            audioChipPromptDuringCall = false
+            let kb = String(format: "%.1f KB", Double(byteCount) / 1024.0)
+            audioChipStatusMessage = audioChipIdleSnapshot != nil
+                ? "During-call snapshot captured (\(kb)) with Idle diff ready. Tap Save Report to Files (.txt)."
+                : "Live during-call snapshot captured (\(kb)). Tap Save Report to Files (.txt)."
+        } else {
+            audioChipIdleSnapshot = snap
+            audioChipPromptDuringCall = (audioChipInCallSnapshot == nil)
+            let kb = String(format: "%.1f KB", Double(byteCount) / 1024.0)
+            if tag == "in_call_requested_while_idle" {
+                audioChipStatusMessage = "Saved baseline (\(kb)), but Android reported no active call. Start a call and tap Capture During-Call Snapshot."
+            } else {
+                audioChipStatusMessage = "Baseline (Idle) captured (\(kb)). Save now or make a brief test call to capture active routing too."
+            }
+        }
     }
 
     func sendDeviceControl(action: String, value: String? = nil) {
@@ -3188,6 +3338,9 @@ final class ActorClient: ObservableObject {
             updated.lastUpdatedAt = Date()
             remoteDeviceState = updated
             syncControlWidgetSnapshot()
+
+        case "AUDIO_CHIP_DIAGNOSTICS_CHUNK":
+            handleAudioChipDiagnosticsChunk(env)
 
         case "SCREEN_MIRROR_STATE":
             if let active = env.mirrorActive {

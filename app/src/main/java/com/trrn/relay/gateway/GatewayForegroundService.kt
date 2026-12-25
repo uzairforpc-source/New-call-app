@@ -432,6 +432,12 @@ class GatewayForegroundService : Service() {
 
     fun buildFullAudioDiagnosticsDump(): String = virtualAudioRouter.buildFullAudioDiagnosticsDump()
 
+    fun buildDeepAudioChipDiagnosticsReport(
+        callStateLabel: String,
+        inCall: Boolean,
+        captureTag: String
+    ): String = virtualAudioRouter.buildDeepAudioChipDiagnosticsReport(callStateLabel, inCall, captureTag)
+
     fun setSpeakerLeakTestMode(mode: SpeakerLeakTestMode) {
         prefs.setSpeakerLeakTestMode(mode)
         val isCallLive = TelecomStateRegistry.callState.value.let {
@@ -2409,6 +2415,79 @@ class GatewayForegroundService : Service() {
                     serviceScope.launch(Dispatchers.IO) {
                         val snap = DeviceControlHelper.getState(this@GatewayForegroundService)
                         safeSend(conn, TrrnJson.encode(buildDeviceStateEnvelope(snap, env.requestId, true)))
+                    }
+                }
+                "REQUEST_AUDIO_CHIP_DIAGNOSTICS" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val reqId = env.requestId ?: UUID.randomUUID().toString()
+                    val requestedTag = env.captureTag?.lowercase() ?: "auto"
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            val currentCallState = TelecomStateRegistry.callState.value
+                            val inCall = currentCallState == CallState.DIALING ||
+                                currentCallState == CallState.RINGING ||
+                                currentCallState == CallState.ACTIVE
+                            val effectiveTag = when (requestedTag) {
+                                "in_call" -> if (inCall) "in_call" else "in_call_requested_while_idle"
+                                "idle" -> "idle"
+                                else -> if (inCall) "in_call" else "idle"
+                            }
+                            appendLog("Collecting audio chip diagnostics ($effectiveTag)...")
+                            val report = buildDeepAudioChipDiagnosticsReport(
+                                callStateLabel = currentCallState.name,
+                                inCall = inCall,
+                                captureTag = effectiveTag
+                            )
+                            val totalBytes = report.toByteArray(Charsets.UTF_8).size
+                            val chunkChars = 160_000
+                            val chunks = if (report.isEmpty()) listOf("") else report.chunked(chunkChars)
+                            val totalChunks = chunks.size
+                            val mutedSpk = virtualAudioRouter.getMutedSpeakerCount()
+                            val mutedMic = virtualAudioRouter.getMutedMicCount()
+                            chunks.forEachIndexed { idx, piece ->
+                                val chunkEnv = SignalingEnvelope(
+                                    type = "AUDIO_CHIP_DIAGNOSTICS_CHUNK",
+                                    deviceId = _state.value.deviceId,
+                                    requestId = reqId,
+                                    success = true,
+                                    captureTag = effectiveTag,
+                                    diagInCall = inCall,
+                                    diagChunkIndex = idx,
+                                    diagTotalChunks = totalChunks,
+                                    diagChunkData = piece,
+                                    diagTotalBytes = totalBytes,
+                                    diagModel = android.os.Build.MODEL ?: "Android",
+                                    diagMutedSpeakerCount = mutedSpk,
+                                    diagMutedMicCount = mutedMic,
+                                    diagCallState = currentCallState.name,
+                                    message = if (idx == totalChunks - 1) "Captured $totalBytes bytes ($effectiveTag)." else "Sending part ${idx + 1}/$totalChunks...",
+                                    timestamp = System.currentTimeMillis()
+                                )
+                                safeSend(conn, TrrnJson.encode(chunkEnv))
+                                if (idx < totalChunks - 1) {
+                                    delay(25L)
+                                }
+                            }
+                            appendLog("Sent audio chip diagnostics ($effectiveTag, $totalBytes bytes, $totalChunks chunks).")
+                        }.onFailure { err ->
+                            appendLog("Audio chip diagnostics failed: ${err.message}")
+                            safeSend(
+                                conn,
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "AUDIO_CHIP_DIAGNOSTICS_CHUNK",
+                                        deviceId = _state.value.deviceId,
+                                        requestId = reqId,
+                                        success = false,
+                                        diagChunkIndex = 0,
+                                        diagTotalChunks = 1,
+                                        diagChunkData = "",
+                                        message = "Failed to collect audio diagnostics: ${err.message ?: "Unknown error"}",
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                )
+                            )
+                        }
                     }
                 }
                 "DEVICE_CONTROL" -> {

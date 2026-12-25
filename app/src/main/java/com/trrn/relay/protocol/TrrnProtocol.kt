@@ -256,7 +256,17 @@ data class SignalingEnvelope(
     val apkPackageName: String? = null,
     val apkSizeBytes: Long? = null,
     val apkSha256: String? = null,
-    val apkProgress: Double? = null
+    val apkProgress: Double? = null,
+    val captureTag: String? = null,
+    val diagInCall: Boolean? = null,
+    val diagChunkIndex: Int? = null,
+    val diagTotalChunks: Int? = null,
+    val diagChunkData: String? = null,
+    val diagTotalBytes: Int? = null,
+    val diagModel: String? = null,
+    val diagMutedSpeakerCount: Int? = null,
+    val diagMutedMicCount: Int? = null,
+    val diagCallState: String? = null
 )
 
 @Serializable

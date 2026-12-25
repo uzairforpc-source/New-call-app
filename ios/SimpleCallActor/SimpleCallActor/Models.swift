@@ -353,6 +353,226 @@ struct SignalingEnvelope: Codable {
     var apkSizeBytes: Int64? = nil
     var apkSha256: String? = nil
     var apkProgress: Double? = nil
+    var captureTag: String? = nil
+    var diagInCall: Bool? = nil
+    var diagChunkIndex: Int? = nil
+    var diagTotalChunks: Int? = nil
+    var diagChunkData: String? = nil
+    var diagTotalBytes: Int? = nil
+    var diagModel: String? = nil
+    var diagMutedSpeakerCount: Int? = nil
+    var diagMutedMicCount: Int? = nil
+    var diagCallState: String? = nil
+}
+
+struct AudioChipSnapshot: Equatable {
+    let captureTag: String
+    let inCall: Bool
+    let callState: String
+    let model: String
+    let totalBytes: Int
+    let mutedSpeakerCount: Int
+    let mutedMicCount: Int
+    let capturedAt: Date
+    let reportText: String
+}
+
+struct PlainTextDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.plainText] }
+
+    var text: String
+
+    init(text: String = "") {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents,
+              let str = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.text = str
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+enum AudioChipReportBuilder {
+    static func suggestedFilename(idle: AudioChipSnapshot?, inCall: AudioChipSnapshot?) -> String {
+        let modelRaw = (inCall?.model ?? idle?.model ?? "Android")
+            .replacingOccurrences(of: " ", with: "-")
+            .filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        let safeModel = modelRaw.isEmpty ? "Android" : modelRaw
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmm"
+        let stamp = fmt.string(from: Date())
+        let tag: String
+        if idle != nil && inCall != nil {
+            tag = "IdleAndCall"
+        } else if inCall != nil {
+            tag = "InCall"
+        } else {
+            tag = "Idle"
+        }
+        return "SimpleCall-Chip-Report-\(safeModel)-\(tag)-\(stamp).txt"
+    }
+
+    static func buildCombinedReport(idle: AudioChipSnapshot?, inCall: AudioChipSnapshot?) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        var out: [String] = []
+        out.append("################################################################")
+        out.append("# SIMPLE CALL — COMBINED ANDROID AUDIO CHIP DIAGNOSTIC EXPORT")
+        out.append("################################################################")
+        out.append("Exported At: \(fmt.string(from: Date()))")
+        out.append("Device Model: \(inCall?.model ?? idle?.model ?? "Unknown")")
+        out.append("Includes Idle Snapshot: \(idle != nil ? "YES (\(idle!.totalBytes) bytes, \(fmt.string(from: idle!.capturedAt)))" : "NO")")
+        out.append("Includes During-Call Snapshot: \(inCall != nil ? "YES (\(inCall!.totalBytes) bytes, \(fmt.string(from: inCall!.capturedAt)), state=\(inCall!.callState))" : "NO")")
+        out.append("")
+
+        if let idle, let inCall {
+            out.append("================================================================")
+            out.append("SECTION 0: AUTOMATIC DIFF (IDLE -> DURING-CALL CHANGES)")
+            out.append("================================================================")
+            let diffText = computeMixerAndDapmDiff(idleText: idle.reportText, inCallText: inCall.reportText)
+            out.append(diffText)
+            out.append("")
+        }
+
+        if let idle {
+            out.append("================================================================")
+            out.append("PART 1: BASELINE / IDLE CHIP SNAPSHOT")
+            out.append("================================================================")
+            out.append(idle.reportText)
+            out.append("")
+        }
+
+        if let inCall {
+            out.append("================================================================")
+            out.append("PART 2: LIVE DURING-CALL CHIP SNAPSHOT")
+            out.append("================================================================")
+            out.append(inCall.reportText)
+            out.append("")
+        }
+
+        return out.joined(separator: "\n")
+    }
+
+    /// Parses ALSA mixer controls and ASoc DAPM widget lines from both snapshots and highlights
+    /// every control that changed value or power state when the cellular call went active.
+    static func computeMixerAndDapmDiff(idleText: String, inCallText: String) -> String {
+        let idleMix = extractMixerControls(from: idleText)
+        let callMix = extractMixerControls(from: inCallText)
+        let idleDapm = extractDapmStates(from: idleText)
+        let callDapm = extractDapmStates(from: inCallText)
+
+        var lines: [String] = []
+        lines.append("--- Changed ALSA Mixer Controls (tinymix / amixer) ---")
+        var mixChanges = 0
+        for key in Set(idleMix.keys).union(callMix.keys).sorted() {
+            let v1 = idleMix[key] ?? "<absent>"
+            let v2 = callMix[key] ?? "<absent>"
+            if v1 != v2 {
+                lines.append("  [\(key)]  IDLE: \(v1)   ==>   CALL: \(v2)")
+                mixChanges += 1
+            }
+        }
+        if mixChanges == 0 {
+            lines.append("  (No mixer control differences detected, or phone was not in an active call during Part 2.)")
+        } else {
+            lines.append("  Total changed mixer controls: \(mixChanges)")
+        }
+
+        lines.append("")
+        lines.append("--- Changed ASoc DAPM Power Widgets ---")
+        var dapmChanges = 0
+        for key in Set(idleDapm.keys).union(callDapm.keys).sorted() {
+            let v1 = idleDapm[key] ?? "<absent>"
+            let v2 = callDapm[key] ?? "<absent>"
+            if v1 != v2 {
+                lines.append("  [\(key)]  IDLE: \(v1)   ==>   CALL: \(v2)")
+                dapmChanges += 1
+            }
+        }
+        if dapmChanges == 0 {
+            lines.append("  (No DAPM widget state changes detected.)")
+        } else {
+            lines.append("  Total changed DAPM widgets: \(dapmChanges)")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    private static func extractMixerControls(from text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var inMixerSection = false
+        var currentCard = "c0"
+        let pattern = #"^\s*\d+\s+(BOOL|INT|ENUM)\s+\d+\s+(.+?)\s{2,}(.+?)\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return result }
+
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            if line.contains("SECTION: 3. FULL HARDWARE MIXER CONTROLS") {
+                inMixerSection = true
+                continue
+            }
+            if inMixerSection && line.contains("SECTION: 4.") {
+                break
+            }
+            guard inMixerSection else { continue }
+            if line.hasPrefix("### Card ") {
+                let cardNum = line.replacingOccurrences(of: "### Card ", with: "")
+                    .replacingOccurrences(of: "###", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                currentCard = "c\(cardNum)"
+                continue
+            }
+            let ns = line as NSString
+            let range = NSRange(location: 0, length: ns.length)
+            if let m = regex.firstMatch(in: line, range: range), m.numberOfRanges >= 4 {
+                let name = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                let val = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespaces)
+                result["\(currentCard):\(name)"] = val
+            }
+        }
+        return result
+    }
+
+    private static func extractDapmStates(from text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var currentFile = ""
+        var inDapm = false
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            if line.contains("--- ASoc DAPM Power Widgets") {
+                inDapm = true
+                continue
+            }
+            if inDapm && line.contains("SECTION: 3.") {
+                break
+            }
+            guard inDapm else { continue }
+            if line.hasPrefix(">>> DAPM_FILE:") {
+                currentFile = line
+                    .replacingOccurrences(of: ">>> DAPM_FILE:", with: "")
+                    .replacingOccurrences(of: "<<<", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            if line.contains(": On ") || line.contains(": Off ") || line.hasSuffix(": On") || line.hasSuffix(": Off") {
+                let parts = line.split(separator: ":", maxSplits: 1)
+                if parts.count == 2 {
+                    let widget = parts[0].trimmingCharacters(in: .whitespaces)
+                    let state = parts[1].trimmingCharacters(in: .whitespaces)
+                    let shortFile = currentFile.split(separator: "/").last.map(String.init) ?? "dapm"
+                    result["\(shortFile):\(widget)"] = state
+                }
+            }
+        }
+        return result
+    }
 }
 
 struct StagedApkUpdateInfo: Equatable {

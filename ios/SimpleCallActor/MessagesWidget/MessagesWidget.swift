@@ -316,22 +316,65 @@ struct MessagesWidget: Widget {
 }
 
 @main
-struct MessagesWidgetBundle: WidgetBundle {
+struct MessagesWidgetMain {
+    static func main() {
+        #if compiler(>=6.0)
+        if #available(iOSApplicationExtension 18.0, *) {
+            MessagesWidgetBundle18.main()
+            return
+        }
+        #endif
+        if #available(iOSApplicationExtension 17.0, *) {
+            MessagesWidgetBundle17.main()
+        } else if #available(iOSApplicationExtension 16.2, *) {
+            MessagesWidgetBundle16_2.main()
+        } else {
+            MessagesWidgetBundle16.main()
+        }
+    }
+}
+
+struct MessagesWidgetBundle16: WidgetBundle {
     var body: some Widget {
         MessagesWidget()
         AndroidAllControlsWidget()
-        if #available(iOS 17.0, *) {
-            AndroidSingleControlWidget()
-        }
+    }
+}
+
+@available(iOS 16.2, *)
+struct MessagesWidgetBundle16_2: WidgetBundle {
+    var body: some Widget {
+        MessagesWidget()
+        AndroidAllControlsWidget()
         #if canImport(ActivityKit)
-        if #available(iOS 16.2, *) {
-            AndroidDataLiveActivity()
-        }
-        #endif
-        #if compiler(>=6.0)
-        if #available(iOS 18.0, *) {
-            AndroidMobileDataControlWidget()
-        }
+        AndroidDataLiveActivity()
         #endif
     }
 }
+
+@available(iOS 17.0, *)
+struct MessagesWidgetBundle17: WidgetBundle {
+    var body: some Widget {
+        MessagesWidget()
+        AndroidAllControlsWidget()
+        AndroidSingleControlWidget()
+        #if canImport(ActivityKit)
+        AndroidDataLiveActivity()
+        #endif
+    }
+}
+
+#if compiler(>=6.0)
+@available(iOS 18.0, *)
+struct MessagesWidgetBundle18: WidgetBundle {
+    var body: some Widget {
+        MessagesWidget()
+        AndroidAllControlsWidget()
+        AndroidSingleControlWidget()
+        #if canImport(ActivityKit)
+        AndroidDataLiveActivity()
+        #endif
+        AndroidMobileDataControlWidget()
+    }
+}
+#endif

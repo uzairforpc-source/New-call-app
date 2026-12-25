@@ -1004,6 +1004,291 @@ class VirtualAudioRouter(
     }
 
     /**
+     * Collects a comprehensive read-only audio chip, SmartPA, ALSA mixer, ASoc DAPM,
+     * vendor XML, framework policy, and kernel diagnostic report suitable for exporting
+     * from the paired iPhone directly to iOS Files (.txt).
+     */
+    fun buildDeepAudioChipDiagnosticsReport(
+        callStateLabel: String,
+        inCall: Boolean,
+        captureTag: String
+    ): String {
+        val sb = StringBuilder(256 * 1024)
+        val hasRoot = RootShell.hasRoot()
+        val nowIso = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", java.util.Locale.US)
+            .format(java.util.Date())
+
+        fun section(title: String) {
+            sb.appendLine()
+            sb.appendLine("================================================================")
+            sb.appendLine("SECTION: $title")
+            sb.appendLine("================================================================")
+        }
+
+        sb.appendLine("################################################################")
+        sb.appendLine("# SIMPLE CALL — FULL ANDROID AUDIO CHIP DIAGNOSTIC REPORT")
+        sb.appendLine("################################################################")
+        sb.appendLine("Captured At: $nowIso")
+        sb.appendLine("Capture Tag: $captureTag")
+        sb.appendLine("In Call At Capture: $inCall ($callStateLabel)")
+        sb.appendLine("Root Available: $hasRoot")
+        sb.appendLine("Manufacturer: ${Build.MANUFACTURER}")
+        sb.appendLine("Brand: ${Build.BRAND}")
+        sb.appendLine("Model: ${Build.MODEL}")
+        sb.appendLine("Device: ${Build.DEVICE}")
+        sb.appendLine("Product: ${Build.PRODUCT}")
+        sb.appendLine("Hardware: ${Build.HARDWARE}")
+        sb.appendLine("Board: ${Build.BOARD}")
+        sb.appendLine("Supported ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
+        sb.appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+        sb.appendLine("Build Display: ${Build.DISPLAY}")
+        sb.appendLine("Fingerprint: ${Build.FINGERPRINT}")
+
+        // 1. Live Router & AudioManager State
+        section("1. PLATFORM, ROUTER & AUDIOMANAGER STATE")
+        sb.appendLine("Engaged: ${engaged.get()}")
+        sb.appendLine("Virtual Plug Active: ${virtualPlugActive.get()} (broadcastSent=${headsetBroadcastSent.get()})")
+        sb.appendLine("Test Mode: ${currentTestMode.title}")
+        sb.appendLine("Route Note: $lastRouteNote")
+        sb.appendLine("Detected SmartPA Info: $detectedSmartPaInfo")
+        sb.appendLine("Muted Speaker Controls (${activeMixerOutputKeys.size}): ${activeMixerOutputKeys.joinToString(", ") { "c${it.first}:${it.second}" }}")
+        sb.appendLine("Muted Mic Controls (${activeMixerMicKeys.size}): ${activeMixerMicKeys.joinToString(", ") { "c${it.first}:${it.second}" }}")
+        sb.appendLine("Vendor Auto-Detected Controls (${vendorAutoDetectedControls.size}): ${vendorAutoDetectedControls.take(120).joinToString(", ")}")
+        if (lastUnmatchedHints.isNotEmpty()) {
+            sb.appendLine("Unmatched Hints: ${lastUnmatchedHints.joinToString(", ")}")
+        }
+        audioManager?.let { am ->
+            runCatching {
+                sb.appendLine("AudioManager.mode: ${am.mode}")
+                @Suppress("DEPRECATION")
+                val speakerOn = am.isSpeakerphoneOn
+                @Suppress("DEPRECATION")
+                val wiredHeadsetOn = am.isWiredHeadsetOn
+                sb.appendLine("AudioManager.isSpeakerphoneOn: $speakerOn")
+                sb.appendLine("AudioManager.isMicrophoneMute: ${am.isMicrophoneMute}")
+                sb.appendLine("AudioManager.isBluetoothScoOn: ${am.isBluetoothScoOn}")
+                sb.appendLine("AudioManager.isWiredHeadsetOn: $wiredHeadsetOn")
+                val streams = listOf(
+                    "VOICE_CALL" to AudioManager.STREAM_VOICE_CALL,
+                    "RING" to AudioManager.STREAM_RING,
+                    "MUSIC" to AudioManager.STREAM_MUSIC,
+                    "ALARM" to AudioManager.STREAM_ALARM,
+                    "NOTIFICATION" to AudioManager.STREAM_NOTIFICATION,
+                    "DTMF" to AudioManager.STREAM_DTMF,
+                    "SYSTEM" to AudioManager.STREAM_SYSTEM
+                )
+                for ((name, stream) in streams) {
+                    val cur = am.getStreamVolume(stream)
+                    val max = am.getStreamMaxVolume(stream)
+                    val min = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) am.getStreamMinVolume(stream) else -1
+                    sb.appendLine("Stream $name: $cur (min=$min, max=$max)")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val commDev = am.communicationDevice
+                    sb.appendLine("Communication Device: ${commDev?.let { "${it.type} (${it.productName}, addr=${it.address})" } ?: "none"}")
+                }
+                val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                sb.appendLine("Output Devices (${outputs.size}):")
+                for (d in outputs) {
+                    sb.appendLine("  OUT id=${d.id} type=${d.type} name='${d.productName}' addr='${d.address}'")
+                }
+                val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                sb.appendLine("Input Devices (${inputs.size}):")
+                for (d in inputs) {
+                    sb.appendLine("  IN id=${d.id} type=${d.type} name='${d.productName}' addr='${d.address}'")
+                }
+            }
+        }
+
+        if (!hasRoot) {
+            section("ROOT UNAVAILABLE")
+            sb.appendLine("Root permission was not granted on Android.")
+            sb.appendLine("Hardware mixers, SmartPA I2C nodes, vendor XMLs, debugfs DAPM, and kernel logs require root.")
+            return sb.toString()
+        }
+
+        // System properties related to audio / platform / SmartPA / modem
+        runCatching {
+            val propsRes = RootShell.exec(
+                "getprop | grep -iE 'audio|vendor\\.audio|ro\\.hardware|ro\\.board|ro\\.soc|ro\\.product\\.device|ro\\.mediatek|ro\\.vendor\\.mtk|mtk|qcom|smartpa|aw8|aw_|fs1|sia|tfa|tas|codec|sound|ril|telephony|persist\\.vendor\\.audio|persist\\.sys\\.audio' | sort",
+                timeoutMs = 8_000L
+            )
+            sb.appendLine("--- Audio & Platform Properties ---")
+            sb.appendLine(propsRes.output.take(40_000))
+        }
+
+        // 2. Sound Cards, PCM, I2C Bus, SmartPA Drivers, Firmware & ASoc DAPM
+        section("2. SOUND CARDS, PCM, I2C SMARTPA & ASOC DAPM")
+        runCatching {
+            val hwCmd = """
+                echo "--- /proc/asound/cards ---"
+                cat /proc/asound/cards 2>/dev/null || true
+                echo "--- /proc/asound/pcm ---"
+                cat /proc/asound/pcm 2>/dev/null || true
+                echo "--- /proc/asound/devices ---"
+                cat /proc/asound/devices 2>/dev/null || true
+                echo "--- /proc/asound/modules ---"
+                cat /proc/asound/modules 2>/dev/null || true
+                echo "--- /proc/asound/version ---"
+                cat /proc/asound/version 2>/dev/null || true
+                echo "--- I2C Devices (bus/name/driver) ---"
+                for d in /sys/bus/i2c/devices/*; do
+                    [ -e "${'$'}d" ] || continue
+                    nm="${'$'}(cat "${'$'}d/name" 2>/dev/null)"
+                    drv="${'$'}(basename "${'$'}(readlink "${'$'}d/driver" 2>/dev/null)" 2>/dev/null)"
+                    mod="${'$'}(cat "${'$'}d/modalias" 2>/dev/null)"
+                    echo "${'$'}(basename "${'$'}d") | name=${'$'}nm | driver=${'$'}drv | modalias=${'$'}mod"
+                done
+                echo "--- SmartPA / Audio I2C Drivers ---"
+                ls -la /sys/bus/i2c/drivers 2>/dev/null | grep -iE 'aw|fs1|sia|tfa|tas|cs35|rt55|pa|spk|rcv|amp|aud|codec|mt63|pmic|snd' || true
+                echo "--- Kernel Audio / Codec / SmartPA Modules ---"
+                ls /sys/module 2>/dev/null | grep -iE 'aw|fs1|sia|tfa|tas|cs35|rt55|smartpa|mt6366|mt6789|mt6|snd_soc|afe|audio|codec|spk|rcv|amp|scp|adsp|ccci' | sort || true
+                echo "--- SmartPA / Audio Sysfs Nodes ---"
+                find /sys/class /sys/kernel/debug /sys/bus/i2c/devices -maxdepth 3 2>/dev/null | grep -iE 'smartpa|aw87|aw88|aw_pa|fs1|sia8|tfa98|tas25|cs35|rt55|audio|mt6366|mtk_spk|speaker|receiver' | head -n 200 || true
+                echo "--- SmartPA / Audio Firmware Files ---"
+                ls -la /vendor/firmware /lib/firmware /vendor/etc/firmware 2>/dev/null | grep -iE 'aw|fs1|sia|tfa|tas|smartpa|spk|acf|cnt|audio|adsp|scp' | head -n 150 || true
+                echo "--- Loaded Audio HAL Libraries ---"
+                ls -la /vendor/lib64/hw/audio*.so /vendor/lib/hw/audio*.so /vendor/lib64/*smartpa*.so /vendor/lib/*smartpa*.so /vendor/lib64/*aw*.so /vendor/lib64/libaudio*.so 2>/dev/null | head -n 150 || true
+                echo "--- Active Magisk Modules ---"
+                for m in /data/adb/modules/*; do
+                    [ -d "${'$'}m" ] || continue
+                    echo "MODULE: ${'$'}(basename "${'$'}m") (disabled=${'$'}([ -f "${'$'}m/disable" ] && echo yes || echo no))"
+                    cat "${'$'}m/module.prop" 2>/dev/null || true
+                done
+            """.trimIndent()
+            val hwRes = RootShell.exec(hwCmd, timeoutMs = 12_000L)
+            sb.appendLine(hwRes.output.take(120_000))
+        }
+
+        // ASoc DAPM Power Widgets (shows exactly which physical amp / speaker / earpiece is ON!)
+        runCatching {
+            val dapmCmd = """
+                echo "--- ASoc DebugFS Tree ---"
+                if [ -d /sys/kernel/debug/asoc ]; then
+                    echo "Cards: ${'$'}(ls /sys/kernel/debug/asoc 2>/dev/null)"
+                    echo "--- ASoc Components ---"
+                    cat /sys/kernel/debug/asoc/components 2>/dev/null | head -n 200 || true
+                    echo "--- ASoc DAIs ---"
+                    cat /sys/kernel/debug/asoc/dais 2>/dev/null | head -n 200 || true
+                    for f in ${'$'}(find /sys/kernel/debug/asoc -maxdepth 4 -type f 2>/dev/null | grep -iE 'dapm|bias|pop|spk|rcv|ear|pa|amp|reg' | head -n 45); do
+                        echo ">>> DAPM_FILE: ${'$'}f <<<"
+                        cat "${'$'}f" 2>/dev/null | head -n 180 || true
+                    done
+                else
+                    echo "/sys/kernel/debug/asoc not mounted"
+                fi
+                echo "--- SmartPA / Speaker I2C Sysfs Values ---"
+                for f in ${'$'}(find /sys/bus/i2c/devices /sys/class -maxdepth 4 -type f 2>/dev/null | grep -iE 'aw8|aw_pa|fs1|sia|tfa|tas|smartpa|spk_mode|pa_enable|pa_status|rcv' | head -n 40); do
+                    case "${'$'}f" in
+                        *uevent*|*power/*) continue ;;
+                    esac
+                    echo ">>> SYSFS: ${'$'}f = ${'$'}(cat "${'$'}f" 2>/dev/null | head -n 25 | tr '\n' ' ') <<<"
+                done
+            """.trimIndent()
+            val dapmRes = RootShell.exec(dapmCmd, timeoutMs = 12_000L)
+            sb.appendLine("--- ASoc DAPM Power Widgets & SmartPA State ---")
+            sb.appendLine(dapmRes.output.take(150_000))
+        }
+
+        // 3. Uncapped Hardware Mixers (tinymix / amixer across EVERY card)
+        val tool = resolveMixerTool()
+        val cards = discoverSoundCards()
+        section("3. FULL HARDWARE MIXER CONTROLS (${tool ?: "none"}, cards=${cards.joinToString(",")})")
+        if (tool != null) {
+            for (c in cards) {
+                val listCmd = if (tool.endsWith("amixer")) {
+                    "${shQuote(tool)} -c $c contents 2>/dev/null"
+                } else if (mixerSupportsDashD) {
+                    "${shQuote(tool)} -D $c 2>/dev/null"
+                } else {
+                    if (c != 0) continue
+                    "${shQuote(tool)} 2>/dev/null"
+                }
+                val mixRes = RootShell.exec(listCmd, timeoutMs = 12_000L)
+                sb.appendLine("### Card $c ###")
+                sb.appendLine(mixRes.output.take(220_000))
+                sb.appendLine()
+            }
+        } else {
+            sb.appendLine("No tinymix/amixer binary found on device.")
+        }
+
+        // 4. Vendor Audio XMLs & Config Files
+        section("4. VENDOR AUDIO XMLS & POLICY CONFIGS")
+        runCatching {
+            val listCmd = """
+                echo "--- Vendor/ODM Audio Config Files ---"
+                ls -la /vendor/etc/*audio* /vendor/etc/*mixer* /odm/etc/*audio* /odm/etc/*mixer* /vendor/etc/audio_param 2>/dev/null | head -n 200 || true
+                echo "--- Audio XML kctls (speaker/rcv/ear/amp/pa/dl) ---"
+                grep -rhiE 'ctl name="[^"]*(rcv|ear|handset|spk|speaker|smartpa|aw|fs1|sia|tfa|tas|amp|adda_dl|lol|hpl|hpr|dl_|ul_|voice|call|speech)[^"]*"' /vendor/etc/mixer_paths*.xml /vendor/etc/audio_device.xml /vendor/etc/audio_param/*.xml /odm/etc/mixer_paths*.xml 2>/dev/null | sort -u | head -n 350 || true
+            """.trimIndent()
+            val listRes = RootShell.exec(listCmd, timeoutMs = 10_000L)
+            sb.appendLine(listRes.output.take(100_000))
+
+            // Dump full contents of key routing XMLs (bounded per file so report stays snappy)
+            val xmlTargets = RootShell.exec(
+                "ls /vendor/etc/mixer_paths*.xml /vendor/etc/audio_device.xml /vendor/etc/audio_policy_configuration.xml /vendor/etc/audio_policy_volumes*.xml /vendor/etc/audio_effects*.xml /odm/etc/mixer_paths*.xml /odm/etc/audio_device.xml 2>/dev/null | sort -u | head -n 12",
+                timeoutMs = 5_000L
+            ).output.lines().map { it.trim() }.filter { it.startsWith("/") }
+
+            for (path in xmlTargets) {
+                val fileRes = RootShell.exec("head -c 65536 ${shQuote(path)} 2>/dev/null", timeoutMs = 6_000L)
+                if (fileRes.output.isNotBlank()) {
+                    sb.appendLine()
+                    sb.appendLine("--- FILE: $path (first 64KB) ---")
+                    sb.appendLine(fileRes.output)
+                }
+            }
+        }
+
+        // 5. Runtime Audio Framework Dumps (dumpsys audio / flinger / policy)
+        section("5. RUNTIME AUDIO FRAMEWORK (DUMPSYS)")
+        runCatching {
+            val dsAudio = RootShell.exec("dumpsys audio 2>/dev/null | head -n 320", timeoutMs = 8_000L)
+            sb.appendLine("--- dumpsys audio (head 320) ---")
+            sb.appendLine(dsAudio.output.take(60_000))
+        }
+        runCatching {
+            val dsFlinger = RootShell.exec("dumpsys media.audio_flinger 2>/dev/null | head -n 320", timeoutMs = 8_000L)
+            sb.appendLine()
+            sb.appendLine("--- dumpsys media.audio_flinger (head 320) ---")
+            sb.appendLine(dsFlinger.output.take(60_000))
+        }
+        runCatching {
+            val dsPolicy = RootShell.exec("dumpsys media.audio_policy 2>/dev/null | head -n 320", timeoutMs = 8_000L)
+            sb.appendLine()
+            sb.appendLine("--- dumpsys media.audio_policy (head 320) ---")
+            sb.appendLine(dsPolicy.output.take(60_000))
+        }
+
+        // 6. Filtered Kernel dmesg & Audio HAL logcat
+        section("6. KERNEL DMESG & AUDIO HAL LOGCAT")
+        runCatching {
+            val dmesgRes = RootShell.exec(
+                "dmesg 2>/dev/null | grep -iE 'smartpa|aw87|aw88|aw_pa|awinic|fs1|foursemi|sia8|sipa|tfa98|tas25|cs35|rt55|mt6366|mt6789|snd_soc|asoc|afe|speaker|rcv|earpiece|handset|audio_dsp|speech' | tail -n 250 || true",
+                timeoutMs = 8_000L
+            )
+            sb.appendLine("--- dmesg (audio / SmartPA filtered, tail 250) ---")
+            sb.appendLine(dmesgRes.output.take(50_000))
+        }
+        runCatching {
+            val logRes = RootShell.exec(
+                "logcat -d -t 800 2>/dev/null | grep -iE 'AudioALSA|AudioFlinger|AudioPolicy|AudioManager|SpeechDriver|SmartPA|aw8|fs1|sia|VirtualAudioRouter|GatewayAudio|Telecom|SimpleCall' | tail -n 220 || true",
+                timeoutMs = 8_000L
+            )
+            sb.appendLine()
+            sb.appendLine("--- logcat (audio / HAL filtered, tail 220) ---")
+            sb.appendLine(logRes.output.take(50_000))
+        }
+
+        sb.appendLine()
+        sb.appendLine("################################################################")
+        sb.appendLine("# END OF AUDIO CHIP DIAGNOSTIC REPORT")
+        sb.appendLine("################################################################")
+        return sb.toString()
+    }
+
+    /**
      * Allows user to immediately silence the physical ringer when a hardware volume key is pressed.
      */
     fun silenceRingerNow(scope: CoroutineScope) {

@@ -76,8 +76,9 @@ private func dispatchWidgetControlAction(action: String, value: String?) {
             updatedAtMs: snap.updatedAtMs
         )
         Task {
+            let content = ActivityContent(state: nextState, staleDate: nil)
             for activity in Activity<AndroidDataAttributes>.activities {
-                await activity.update(using: nextState)
+                await activity.update(content)
             }
         }
     }
@@ -110,7 +111,8 @@ struct ToggleAndroidControlIntent: AudioPlaybackIntent {
     }
 }
 
-@available(iOS 16.0, *)
+#if compiler(>=6.0)
+@available(iOS 18.0, *)
 struct SetAndroidDataIntent: SetValueIntent {
     static var title: LocalizedStringResource = "Android Mobile Data"
     static var description = IntentDescription("Turns Mobile Data ON or OFF on your paired Android phone.")
@@ -132,3 +134,4 @@ struct SetAndroidDataIntent: SetValueIntent {
         return .result()
     }
 }
+#endif
