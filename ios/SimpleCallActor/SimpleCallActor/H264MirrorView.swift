@@ -13,8 +13,9 @@ final class H264MirrorDecoder {
         didSet {
             if let layer = displayLayer {
                 configureLayer(layer)
-                if let cached = lastKeyframeData {
-                    enqueueAnnexBFrame(cached)
+                queue.async { [weak self] in
+                    guard let self, let cached = self.lastKeyframeData else { return }
+                    self.decodeAndEnqueue(cached)
                 }
             }
         }
@@ -32,12 +33,12 @@ final class H264MirrorDecoder {
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
         var timebase: CMTimebase?
-        CMTimebaseCreateWithSourceClock(
+        let status = CMTimebaseCreateWithSourceClock(
             allocator: kCFAllocatorDefault,
             sourceClock: CMClockGetHostTimeClock(),
             timebaseOut: &timebase
         )
-        if let tb = timebase {
+        if status == noErr, let tb = timebase {
             CMTimebaseSetRate(tb, rate: 1.0)
             layer.controlTimebase = tb
         }
@@ -131,14 +132,20 @@ final class H264MirrorDecoder {
                 guard let ppsPtr = ppsRaw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                 let pointers: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
                 let sizes: [Int] = [sps.count, pps.count]
-                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    allocator: kCFAllocatorDefault,
-                    parameterSetCount: 2,
-                    parameterSetPointers: pointers,
-                    parameterSetSizes: sizes,
-                    nalUnitHeaderLength: 4,
-                    formatDescriptionOut: &desc
-                )
+                return pointers.withUnsafeBufferPointer { ptrBuf in
+                    guard let ptrBase = ptrBuf.baseAddress else { return OSStatus(-1) }
+                    return sizes.withUnsafeBufferPointer { sizeBuf in
+                        guard let sizeBase = sizeBuf.baseAddress else { return OSStatus(-1) }
+                        return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                            allocator: kCFAllocatorDefault,
+                            parameterSetCount: 2,
+                            parameterSetPointers: ptrBase,
+                            parameterSetSizes: sizeBase,
+                            nalUnitHeaderLength: 4,
+                            formatDescriptionOut: &desc
+                        )
+                    }
+                }
             }
         }
         return status == noErr ? desc : nil
@@ -192,8 +199,9 @@ final class H264MirrorDecoder {
         guard status == noErr, let sb = sampleBuffer else { return nil }
 
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+           CFArrayGetCount(attachments) > 0,
+           let rawDict = CFArrayGetValueAtIndex(attachments, 0) {
+            let dict = unsafeBitCast(rawDict, to: CFMutableDictionary.self)
             CFDictionarySetValue(
                 dict,
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),

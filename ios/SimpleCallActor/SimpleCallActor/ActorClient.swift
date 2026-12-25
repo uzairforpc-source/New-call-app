@@ -1900,7 +1900,8 @@ final class ActorClient: ObservableObject {
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         mirrorTcpConn = conn
         mirrorTcpConnected = false
-        mirrorTcpBuffer.clear(keepingCapacity: true)
+        let buffer = mirrorTcpBuffer
+        buffer.clear(keepingCapacity: true)
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -1911,7 +1912,7 @@ final class ActorClient: ObservableObject {
                 Task { @MainActor [weak self] in
                     self?.mirrorTcpConnected = true
                 }
-                self.receiveMirrorTcpLoop(conn: conn)
+                self.receiveMirrorTcpLoop(conn: conn, buffer: buffer)
             case .failed, .cancelled:
                 Task { @MainActor [weak self] in
                     if self?.mirrorTcpConn === conn {
@@ -1932,11 +1933,11 @@ final class ActorClient: ObservableObject {
         mirrorTcpBuffer.clear(keepingCapacity: false)
     }
 
-    private func receiveMirrorTcpLoop(conn: NWConnection) {
+    private nonisolated func receiveMirrorTcpLoop(conn: NWConnection, buffer: MirrorTcpFrameBuffer) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 131072) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
-                let (packets, invalid) = self.mirrorTcpBuffer.appendAndDrain(data)
+                let (packets, invalid) = buffer.appendAndDrain(data)
                 if invalid {
                     conn.cancel()
                     return
@@ -1958,7 +1959,7 @@ final class ActorClient: ObservableObject {
                 }
                 return
             }
-            self.receiveMirrorTcpLoop(conn: conn)
+            self.receiveMirrorTcpLoop(conn: conn, buffer: buffer)
         }
     }
 
