@@ -1,0 +1,126 @@
+name: Build unsigned iOS IPA for SideStore
+description: Generates the Xcode project, builds the unsigned Release iOS app bundle, validates embedded widgets, and uploads the SideStore IPA artifact.
+
+outputs:
+  build_started:
+    description: 'true once a hosted Mac runner was acquired and the build began'
+    value: ${{ steps.mark_started.outputs.build_started }}
+
+inputs:
+  build_label:
+    description: 'Human-readable runner label for logs'
+    required: false
+    default: 'macos'
+
+runs:
+  using: composite
+  steps:
+    - name: Mark runner acquired
+      id: mark_started
+      shell: bash
+      run: |
+        echo "build_started=true" >> "$GITHUB_OUTPUT"
+        echo "Acquired runner (${{ inputs.build_label }}) — arch: $(uname -m), macOS: $(sw_vers -productVersion)"
+
+    - name: Show Xcode version
+      shell: bash
+      run: xcodebuild -version
+
+    - name: Install XcodeGen
+      shell: bash
+      run: |
+        if ! command -v xcodegen >/dev/null 2>&1; then
+          for attempt in 1 2 3; do
+            echo "Installing xcodegen (attempt $attempt/3)..."
+            if HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              brew install xcodegen
+            fi
+            sleep 5
+          done
+        fi
+        xcodegen --version
+
+    - name: Generate Xcode project
+      working-directory: ios/SimpleCallActor
+      shell: bash
+      run: xcodegen generate
+
+    - name: Resolve Swift packages
+      working-directory: ios/SimpleCallActor
+      shell: bash
+      run: |
+        set -eo pipefail
+        for attempt in 1 2; do
+          echo "Resolving SwiftPM packages (attempt $attempt/2)..."
+          if xcodebuild -resolvePackageDependencies \
+            -project SimpleCallActor.xcodeproj \
+            -scheme SimpleCallActor \
+            -derivedDataPath build; then
+            break
+          fi
+          if [ "$attempt" -eq 2 ]; then
+            exit 1
+          fi
+          sleep 5
+        done
+
+    - name: Build unsigned iOS app bundle
+      working-directory: ios/SimpleCallActor
+      shell: bash
+      run: |
+        set -eo pipefail
+        if ! xcodebuild clean build \
+          -project SimpleCallActor.xcodeproj \
+          -scheme SimpleCallActor \
+          -configuration Release \
+          -sdk iphoneos \
+          -destination "generic/platform=iOS" \
+          -derivedDataPath build \
+          DEVELOPMENT_TEAM="" \
+          CODE_SIGN_STYLE=Manual \
+          PROVISIONING_PROFILE_SPECIFIER="" \
+          CODE_SIGN_IDENTITY="" \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGNING_ALLOWED=NO \
+          ONLY_ACTIVE_ARCH=NO \
+          ENABLE_BITCODE=NO \
+          SWIFT_STRICT_CONCURRENCY=minimal 2>&1 | tee /tmp/xcodebuild.log; then
+          echo "=== XCODEBUILD ERROR SUMMARY ==="
+          grep -nE "error:|fatal error:|BUILD FAILED" /tmp/xcodebuild.log | tail -n 80 || tail -n 120 /tmp/xcodebuild.log
+          exit 65
+        fi
+
+    - name: Upload Xcode build log on failure
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ios-xcodebuild-log
+        path: /tmp/xcodebuild.log
+        if-no-files-found: ignore
+
+    - name: Package IPA for SideStore
+      working-directory: ios/SimpleCallActor
+      shell: bash
+      run: |
+        set -eo pipefail
+        rm -rf Payload SimpleCallActor-SideStore.ipa
+        mkdir -p Payload
+        APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+        test -n "$APP_PATH"
+        cp -R "$APP_PATH" Payload/
+        BUNDLE_NAME="$(basename "$APP_PATH")"
+        test -f "Payload/$BUNDLE_NAME/Info.plist"
+        /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "Payload/$BUNDLE_NAME/Info.plist"
+        /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "Payload/$BUNDLE_NAME/Info.plist"
+        test -f "Payload/$BUNDLE_NAME/PlugIns/MessagesWidget.appex/Info.plist"
+        /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "Payload/$BUNDLE_NAME/PlugIns/MessagesWidget.appex/Info.plist"
+        zip -r SimpleCallActor-SideStore.ipa Payload
+
+    - name: Upload SideStore IPA artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: Phone-SideStore-ipa
+        path: ios/SimpleCallActor/SimpleCallActor-SideStore.ipa

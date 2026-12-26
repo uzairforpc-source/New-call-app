@@ -6,91 +6,100 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Mac runner pool (change only if GitHub shows Internal server error)'
+        description: 'Mac runner pool (auto tries Intel first, then falls back across pools if GitHub has capacity errors)'
         required: false
-        default: 'macos-latest'
+        default: 'auto'
         type: choice
         options:
-          - macos-latest
-          - macos-26
+          - auto
           - macos-15-intel
+          - macos-26-intel
           - macos-15
+          - macos-26
+          - macos-latest
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-ios-ipa:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+  # Primary defaults to macos-15-intel (x86_64) to avoid GitHub's congested macOS ARM64 pool.
+  # xcodebuild cross-compiles the exact same ARM64 iOS device IPA from Intel macOS.
+  build-primary:
+    name: Build IPA (${{ (inputs.runner && inputs.runner != 'auto') && inputs.runner || 'macos-15-intel' }})
+    runs-on: ${{ (inputs.runner && inputs.runner != 'auto') && inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 25
+    outputs:
+      build_started: ${{ steps.ios_build.outputs.build_started }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Show Xcode version
-        run: xcodebuild -version
-
-      - name: Install XcodeGen
-        run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen || brew install xcodegen
-          fi
-          xcodegen --version
-
-      - name: Generate Xcode project
-        working-directory: ios/SimpleCallActor
-        run: xcodegen generate
-
-      - name: Build unsigned iOS app bundle
-        working-directory: ios/SimpleCallActor
-        shell: bash
-        run: |
-          set -eo pipefail
-          if ! xcodebuild clean build \
-            -project SimpleCallActor.xcodeproj \
-            -scheme SimpleCallActor \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination "generic/platform=iOS" \
-            -derivedDataPath build \
-            DEVELOPMENT_TEAM="" \
-            CODE_SIGN_STYLE=Manual \
-            PROVISIONING_PROFILE_SPECIFIER="" \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            ONLY_ACTIVE_ARCH=NO \
-            ENABLE_BITCODE=NO \
-            SWIFT_STRICT_CONCURRENCY=minimal 2>&1 | tee /tmp/xcodebuild.log; then
-            echo "=== XCODEBUILD ERROR SUMMARY ==="
-            grep -nE "error:|fatal error:|BUILD FAILED" /tmp/xcodebuild.log | tail -n 80 || tail -n 120 /tmp/xcodebuild.log
-            exit 65
-          fi
-
-      - name: Upload Xcode build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v7
+      - id: ios_build
+        uses: ./.github/actions/build-ios-ipa
         with:
-          name: ios-xcodebuild-log
-          path: /tmp/xcodebuild.log
-          if-no-files-found: ignore
+          build_label: ${{ (inputs.runner && inputs.runner != 'auto') && inputs.runner || 'macos-15-intel' }}
 
-      - name: Package IPA for SideStore
-        working-directory: ios/SimpleCallActor
-        shell: bash
-        run: |
-          set -eo pipefail
-          rm -rf Payload SimpleCallActor-SideStore.ipa
-          mkdir -p Payload
-          APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
-          test -n "$APP_PATH"
-          cp -R "$APP_PATH" Payload/
-          BUNDLE_NAME="$(basename "$APP_PATH")"
-          test -f "Payload/$BUNDLE_NAME/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "Payload/$BUNDLE_NAME/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "Payload/$BUNDLE_NAME/Info.plist"
-          test -f "Payload/$BUNDLE_NAME/PlugIns/MessagesWidget.appex/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "Payload/$BUNDLE_NAME/PlugIns/MessagesWidget.appex/Info.plist"
-          zip -r SimpleCallActor-SideStore.ipa Payload
-
-      - name: Upload SideStore IPA artifact
-        uses: actions/upload-artifact@v7
+  # Automatic failover jobs only trigger when NO earlier job was acquired by a hosted runner
+  # (i.e. GitHub "Internal server error" / "not acquired by Runner"). Real Xcode compile errors
+  # set build_started=true and stop failover immediately so runner minutes are not wasted.
+  build-fallback-intel-26:
+    name: Fallback Build IPA (macos-26-intel)
+    needs: [ build-primary ]
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'workflow_dispatch' || inputs.runner == 'auto' || inputs.runner == '') &&
+      needs.build-primary.result != 'success' &&
+      needs.build-primary.outputs.build_started != 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    outputs:
+      build_started: ${{ steps.ios_build.outputs.build_started }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: ios_build
+        uses: ./.github/actions/build-ios-ipa
         with:
-          name: Phone-SideStore-ipa
-          path: ios/SimpleCallActor/SimpleCallActor-SideStore.ipa
+          build_label: macos-26-intel
+
+  build-fallback-macos-15:
+    name: Fallback Build IPA (macos-15)
+    needs: [ build-primary, build-fallback-intel-26 ]
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'workflow_dispatch' || inputs.runner == 'auto' || inputs.runner == '') &&
+      needs.build-primary.result != 'success' &&
+      needs.build-fallback-intel-26.result != 'success' &&
+      needs.build-primary.outputs.build_started != 'true' &&
+      needs.build-fallback-intel-26.outputs.build_started != 'true'
+    runs-on: macos-15
+    timeout-minutes: 25
+    outputs:
+      build_started: ${{ steps.ios_build.outputs.build_started }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: ios_build
+        uses: ./.github/actions/build-ios-ipa
+        with:
+          build_label: macos-15
+
+  build-fallback-macos-26:
+    name: Fallback Build IPA (macos-26)
+    needs: [ build-primary, build-fallback-intel-26, build-fallback-macos-15 ]
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'workflow_dispatch' || inputs.runner == 'auto' || inputs.runner == '') &&
+      needs.build-primary.result != 'success' &&
+      needs.build-fallback-intel-26.result != 'success' &&
+      needs.build-fallback-macos-15.result != 'success' &&
+      needs.build-primary.outputs.build_started != 'true' &&
+      needs.build-fallback-intel-26.outputs.build_started != 'true' &&
+      needs.build-fallback-macos-15.outputs.build_started != 'true'
+    runs-on: macos-26
+    timeout-minutes: 25
+    outputs:
+      build_started: ${{ steps.ios_build.outputs.build_started }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: ios_build
+        uses: ./.github/actions/build-ios-ipa
+        with:
+          build_label: macos-26
