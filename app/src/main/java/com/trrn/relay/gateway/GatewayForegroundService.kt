@@ -555,7 +555,6 @@ class GatewayForegroundService : Service() {
         clientRoles.clear()
         clientLastSeenMs.clear()
         clientOnHotspot.clear()
-        clientOnHotspot.clear()
         restoreNormalAudioMode()
         setAndroidMicMutedForConnection(false)
         TelecomStateRegistry.isActorConnected = false
@@ -816,7 +815,6 @@ class GatewayForegroundService : Service() {
                         pendingRoles.remove(deadWs)
                         clientRoles.remove(deadWs)
                         clientLastSeenMs.remove(deadWs)
-                        clientOnHotspot.remove(deadWs)
                         clientOnHotspot.remove(deadWs)
                         runCatching { deadWs.close() }
                     }

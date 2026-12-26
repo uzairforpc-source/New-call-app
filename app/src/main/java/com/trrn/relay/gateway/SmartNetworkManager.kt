@@ -461,12 +461,6 @@ class SmartNetworkManager(
         runSu("cmd wifi set-wifi-enabled disabled 2>/dev/null || svc wifi disable 2>/dev/null")
     }
 
-    private fun disableWifiViaRoot() {
-        cachedRootSsid = null
-        lastObservedSsid = null
-        runSu("cmd wifi set-wifi-enabled disabled 2>/dev/null || svc wifi disable 2>/dev/null")
-    }
-
     private fun forceConnectWifiViaRoot(ssid: String): Boolean {
         val safeSsid = ssid.replace("'", "'\"'\"'")
         val listOut = runSu("cmd wifi list-networks 2>/dev/null")
