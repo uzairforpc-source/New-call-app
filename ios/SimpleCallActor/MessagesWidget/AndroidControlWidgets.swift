@@ -452,4 +452,73 @@ struct AndroidMobileDataControlWidget: ControlWidget {
         .description("Toggle Mobile Data ON or OFF on your paired Android phone from Control Center.")
     }
 }
+
+@available(iOS 18.0, *)
+struct AndroidDataSimValueProvider: ControlValueProvider {
+    var previewValue: Int { 0 }
+
+    func currentValue() async throws -> Int {
+        SharedWidgetStore.loadControlState().dataSimSlot
+    }
+}
+
+@available(iOS 18.0, *)
+struct AndroidDataSimSwitchControlWidget: ControlWidget {
+    static let kind: String = "AndroidDataSimSwitchControlWidget"
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(
+            kind: Self.kind,
+            provider: AndroidDataSimValueProvider()
+        ) { slot in
+            ControlWidgetButton(action: ToggleAndroidDataSimIntent()) {
+                Label("Data SIM \(slot + 1)", systemImage: slot == 0 ? "1.circle.fill" : "2.circle.fill")
+            }
+        }
+        .displayName("Switch Data SIM (1/2)")
+        .description("Switch Mobile Data between SIM 1 and SIM 2 on your paired Android phone.")
+    }
+}
+
+@available(iOS 18.0, *)
+struct AndroidDataSim1ControlWidget: ControlWidget {
+    static let kind: String = "AndroidDataSim1ControlWidget"
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(
+            kind: Self.kind,
+            provider: AndroidDataSimValueProvider()
+        ) { slot in
+            ControlWidgetButton(action: SelectAndroidDataSim1Intent()) {
+                Label(
+                    slot == 0 ? "SIM 1 Active" : "Use SIM 1",
+                    systemImage: slot == 0 ? "simcard.fill" : "simcard"
+                )
+            }
+        }
+        .displayName("Android Data SIM 1")
+        .description("Set Android Mobile Data directly to SIM 1 from Control Center.")
+    }
+}
+
+@available(iOS 18.0, *)
+struct AndroidDataSim2ControlWidget: ControlWidget {
+    static let kind: String = "AndroidDataSim2ControlWidget"
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(
+            kind: Self.kind,
+            provider: AndroidDataSimValueProvider()
+        ) { slot in
+            ControlWidgetButton(action: SelectAndroidDataSim2Intent()) {
+                Label(
+                    slot == 1 ? "SIM 2 Active" : "Use SIM 2",
+                    systemImage: slot == 1 ? "simcard.fill" : "simcard"
+                )
+            }
+        }
+        .displayName("Android Data SIM 2")
+        .description("Set Android Mobile Data directly to SIM 2 from Control Center.")
+    }
+}
 #endif

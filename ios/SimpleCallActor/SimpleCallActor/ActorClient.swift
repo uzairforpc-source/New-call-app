@@ -142,6 +142,7 @@ final class ActorClient: ObservableObject {
     @Published var muted: Bool = false
     @Published var speakerOn: Bool = false
     @Published var aecEnabled: Bool = true
+    @Published var micBoostEnabled: Bool = true
     @Published var callHapticsEnabled: Bool = true
     @Published var vibrateForIncomingCall: Bool = true
     @Published var incomingVibratePattern: IncomingVibratePattern = .longCall
@@ -176,6 +177,8 @@ final class ActorClient: ObservableObject {
     @Published var keepAliveWhileLocked: Bool = true
     @Published var autoCopyOtp: Bool = true
     @Published var badgeMode: AppBadgeMode = .combined
+    @Published var appThemeMode: AppThemeMode = .system
+    @Published var appAccentTheme: AppAccentTheme = .green
     @Published var isDialCooldown: Bool = false
 
     @Published var discoveredHostIp: String? = nil
@@ -350,6 +353,7 @@ final class ActorClient: ObservableObject {
         static let lastSyncedCallLogTs = "actor_last_synced_call_log_ts"
         static let simSlot = "actor_selected_sim"
         static let aecEnabled = "actor_aec_enabled"
+        static let micBoostEnabled = "actor_mic_boost_enabled"
         static let callHapticsEnabled = "actor_call_haptics_enabled"
         static let vibrateForIncomingCall = "actor_vibrate_incoming_call"
         static let incomingVibratePattern = "actor_incoming_vibrate_pattern"
@@ -375,6 +379,8 @@ final class ActorClient: ObservableObject {
         static let androidHotspotSsid = "actor_android_hotspot_ssid"
         static let androidHotspotPassword = "actor_android_hotspot_pass"
         static let autoJoinHotspot = "actor_auto_join_hotspot"
+        static let appThemeMode = "actor_app_theme_mode"
+        static let appAccentTheme = "actor_app_accent_theme"
     }
 
     init() {
@@ -441,6 +447,9 @@ final class ActorClient: ObservableObject {
         if defaults.object(forKey: Keys.aecEnabled) != nil {
             self.aecEnabled = defaults.bool(forKey: Keys.aecEnabled)
         }
+        if defaults.object(forKey: Keys.micBoostEnabled) != nil {
+            self.micBoostEnabled = defaults.bool(forKey: Keys.micBoostEnabled)
+        }
         if defaults.object(forKey: Keys.callHapticsEnabled) != nil {
             self.callHapticsEnabled = defaults.bool(forKey: Keys.callHapticsEnabled)
         }
@@ -482,6 +491,14 @@ final class ActorClient: ObservableObject {
         if let rawMode = defaults.string(forKey: Keys.badgeMode),
            let mode = AppBadgeMode(rawValue: rawMode) {
             self.badgeMode = mode
+        }
+        if let rawTheme = defaults.string(forKey: Keys.appThemeMode),
+           let theme = AppThemeMode(rawValue: rawTheme) {
+            self.appThemeMode = theme
+        }
+        if let rawAccent = defaults.string(forKey: Keys.appAccentTheme),
+           let accent = AppAccentTheme(rawValue: rawAccent) {
+            self.appAccentTheme = accent
         }
         self.androidHotspotSsid = defaults.string(forKey: Keys.androidHotspotSsid) ?? ""
         self.androidHotspotPassword = defaults.string(forKey: Keys.androidHotspotPassword) ?? ""
@@ -754,35 +771,48 @@ final class ActorClient: ObservableObject {
     private func applySharedControlStateIfNewer() {
         let shared = SharedWidgetStore.loadControlState()
         let prevTs = lastControlWidgetSnapshot?.updatedAtMs ?? 0
-        guard shared.updatedAtMs > prevTs else { return }
+        guard shared.updatedAtMs > prevTs || (shared.updatedAtMs == prevTs && shared != lastControlWidgetSnapshot) else { return }
         lastControlWidgetSnapshot = shared
+        var changed = false
         // Mirror optimistic/intent updates into in-app Control tab without echoing back to SharedWidgetStore (prevents feedback loops)
         if remoteDeviceState.mobileDataEnabled != shared.mobileDataEnabled {
             remoteDeviceState.mobileDataEnabled = shared.mobileDataEnabled
+            changed = true
         }
         if remoteDeviceState.dataSimSlot != shared.dataSimSlot {
             remoteDeviceState.dataSimSlot = shared.dataSimSlot
+            changed = true
         }
         if remoteDeviceState.hotspotEnabled != shared.hotspotEnabled {
             remoteDeviceState.hotspotEnabled = shared.hotspotEnabled
+            changed = true
         }
         if remoteDeviceState.wifiEnabled != shared.wifiEnabled {
             remoteDeviceState.wifiEnabled = shared.wifiEnabled
+            changed = true
         }
         if remoteDeviceState.bluetoothEnabled != shared.bluetoothEnabled {
             remoteDeviceState.bluetoothEnabled = shared.bluetoothEnabled
+            changed = true
         }
         if remoteDeviceState.airplaneModeEnabled != shared.airplaneModeEnabled {
             remoteDeviceState.airplaneModeEnabled = shared.airplaneModeEnabled
+            changed = true
         }
         if remoteDeviceState.flashlightEnabled != shared.flashlightEnabled {
             remoteDeviceState.flashlightEnabled = shared.flashlightEnabled
+            changed = true
         }
         if remoteDeviceState.ringerMode != shared.ringerMode {
             remoteDeviceState.ringerMode = shared.ringerMode
+            changed = true
         }
         if remoteDeviceState.screenOn != shared.screenOn {
             remoteDeviceState.screenOn = shared.screenOn
+            changed = true
+        }
+        if changed {
+            syncDataLiveActivityIfNeeded()
         }
     }
 
@@ -1159,6 +1189,12 @@ final class ActorClient: ObservableObject {
         audioBridge?.setAecEnabled(enabled)
     }
 
+    func toggleMicBoost(_ enabled: Bool) {
+        micBoostEnabled = enabled
+        defaults.set(enabled, forKey: Keys.micBoostEnabled)
+        audioBridge?.setMicBoostEnabled(enabled)
+    }
+
     func toggleCallHaptics(_ enabled: Bool) {
         callHapticsEnabled = enabled
         CallHaptics.isEnabled = enabled
@@ -1403,17 +1439,30 @@ final class ActorClient: ObservableObject {
         }
     }
 
+    func setAppThemeMode(_ mode: AppThemeMode) {
+        appThemeMode = mode
+        defaults.set(mode.rawValue, forKey: Keys.appThemeMode)
+    }
+
+    func setAppAccentTheme(_ accent: AppAccentTheme) {
+        appAccentTheme = accent
+        defaults.set(accent.rawValue, forKey: Keys.appAccentTheme)
+    }
+
     func markThreadRead(address: String) {
         let key = Self.threadMatchKey(address)
         if !key.isEmpty {
-            let latestIncomingTs = smsMessages
-                .filter { $0.direction != "out" && Self.threadMatchKey($0.address) == key }
+            // Only advance the read cursor to an actual synced incoming message timestamp —
+            // never to iPhone's local wall-clock `now`, which could hide future Android SMS if clocks skew.
+            if let latestIncomingTs = smsMessages
+                .filter({ $0.direction != "out" && Self.threadMatchKey($0.address) == key })
                 .map(\.timestamp)
-                .max() ?? Int64(Date().timeIntervalSince1970 * 1000)
-            let prev = lastReadTimestampByThread[key] ?? 0
-            if latestIncomingTs > prev {
-                lastReadTimestampByThread[key] = latestIncomingTs
-                persistLastReadByThread()
+                .max() {
+                let prev = lastReadTimestampByThread[key] ?? 0
+                if latestIncomingTs > prev {
+                    lastReadTimestampByThread[key] = latestIncomingTs
+                    persistLastReadByThread()
+                }
             }
             if manuallyUnreadThreadKeys.remove(key) != nil {
                 persistManuallyUnreadThreads()
@@ -2957,15 +3006,29 @@ final class ActorClient: ObservableObject {
                     }
                     if !newlyMissed.isEmpty {
                         // Keep messages in the currently open thread marked read; leave all others unread until viewed
-                        if let activeKey = self.activeThreadKey, !activeKey.isEmpty {
-                            let activeLatest = newlyMissed
-                                .filter { Self.threadMatchKey($0.address) == activeKey }
-                                .map(\.timestamp)
-                                .max()
-                            if let activeLatest, activeLatest > (self.lastReadTimestampByThread[activeKey] ?? 0) {
-                                self.lastReadTimestampByThread[activeKey] = activeLatest
-                                self.persistLastReadByThread()
+                        let activeKey = self.activeThreadKey ?? ""
+                        var unreadFlagsChanged = false
+                        var readCursorChanged = false
+                        for msg in newlyMissed {
+                            let key = Self.threadMatchKey(msg.address)
+                            guard !key.isEmpty else { continue }
+                            if !activeKey.isEmpty && key == activeKey {
+                                if msg.timestamp > (self.lastReadTimestampByThread[key] ?? 0) {
+                                    self.lastReadTimestampByThread[key] = msg.timestamp
+                                    readCursorChanged = true
+                                }
+                            } else if (self.lastReadTimestampByThread[key] ?? 0) >= msg.timestamp {
+                                // Clock skew or prior read cursor must never swallow a brand-new incoming SMS.
+                                if self.manuallyUnreadThreadKeys.insert(key).inserted {
+                                    unreadFlagsChanged = true
+                                }
                             }
+                        }
+                        if readCursorChanged {
+                            self.persistLastReadByThread()
+                        }
+                        if unreadFlagsChanged {
+                            self.persistManuallyUnreadThreads()
                         }
                         self.recomputeUnreadMessagesCount()
                         var newestOtp: DetectedOtp? = nil
@@ -3525,9 +3588,13 @@ final class ActorClient: ObservableObject {
             } else {
                 pendingPostCallSync = true
             }
-            requestDeviceState()
-            syncControlWidgetSnapshot(forceReload: true)
+            applySharedControlStateIfNewer()
+            let hadPendingWidgetCmds = !SharedWidgetStore.peekPendingCommands().isEmpty
             consumePendingWidgetControlCommands()
+            if !hadPendingWidgetCmds {
+                requestDeviceState()
+                syncControlWidgetSnapshot(forceReload: true)
+            }
 
         case "AUTH_ERROR":
             pendingPasscode = nil
@@ -4082,6 +4149,11 @@ final class ActorClient: ObservableObject {
                     if manuallyUnreadThreadKeys.remove(incomingKey) != nil {
                         persistManuallyUnreadThreads()
                     }
+                } else if !incomingKey.isEmpty && (lastReadTimestampByThread[incomingKey] ?? 0) >= ts {
+                    // Protect new incoming SMS from being hidden as read if iPhone/Android clocks differ.
+                    if manuallyUnreadThreadKeys.insert(incomingKey).inserted {
+                        persistManuallyUnreadThreads()
+                    }
                 }
                 recomputeUnreadMessagesCount()
                 NotificationHelper.shared.notifySms(
@@ -4360,6 +4432,7 @@ final class ActorClient: ObservableObject {
             speakerOn: speakerOn,
             muted: muted,
             aecEnabled: aecEnabled,
+            micBoostEnabled: micBoostEnabled,
             onFirstPacketReceived: { [weak self] in
                 Task { @MainActor in
                     if self?.callState == .dialing {
@@ -4750,11 +4823,13 @@ final class ActorClient: ObservableObject {
         heartbeatTask = Task {
             var seq: Int64 = 1
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    self.applySharedControlStateIfNewer()
                     guard self.isSocketAlive, let activeTask = self.webSocketTask else { return }
-                    if Date().timeIntervalSince(self.lastServerResponseAt) > 90.0 {
+                    self.consumePendingWidgetControlCommands()
+                    if Date().timeIntervalSince(self.lastServerResponseAt) > 22.0 {
                         self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                         return
                     }
@@ -4782,7 +4857,7 @@ final class ActorClient: ObservableObject {
                             guard self.webSocketTask === activeTask else { return }
                             if error != nil {
                                 self.consecutiveHeartbeatFailures += 1
-                                if self.consecutiveHeartbeatFailures >= 8 && Date().timeIntervalSince(self.lastServerResponseAt) > 45.0 {
+                                if self.consecutiveHeartbeatFailures >= 3 && Date().timeIntervalSince(self.lastServerResponseAt) > 12.0 {
                                     self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                                 }
                             } else {
@@ -5439,22 +5514,33 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
 /// decimation, and continuous slew-limited AGC converting any AVAudioPCMBuffer into crisp
 /// 16 kHz mono little-endian Int16 PCM bytes with zero between-word click artifacts.
 final class PcmMicResampler {
+    private let boostLock = UnfairLock()
+    private var boostEnabled: Bool = true
     private var phase: Double = 0.0
     private var prevSample: Float = 0.0
     private var dcPrevIn: Float = 0.0
     private var dcPrevOut: Float = 0.0
-    private var agcEnv: Float = 0.05
-    private var smoothMicGain: Float = 2.6
+    private var agcEnv: Float = 0.03
+    private var smoothMicGain: Float = 3.2
     private var micGateGain: Float = 1.0
     private var initialized: Bool = false
+
+    func setBoostEnabled(_ enabled: Bool) {
+        boostLock.lock()
+        boostEnabled = enabled
+        boostLock.unlock()
+    }
 
     func reset() {
         phase = 0.0
         prevSample = 0.0
         dcPrevIn = 0.0
         dcPrevOut = 0.0
-        agcEnv = 0.05
-        smoothMicGain = 2.6
+        agcEnv = 0.03
+        boostLock.lock()
+        let boosted = boostEnabled
+        boostLock.unlock()
+        smoothMicGain = boosted ? 3.2 : 1.8
         micGateGain = 1.0
         initialized = false
     }
@@ -5539,8 +5625,22 @@ final class PcmMicResampler {
         var pos = phase
         let maxPos = Double(frameCount)
         var peakAbs: Float = 0
-        let baseMicGain: Float = 2.4
-        let maxMicGain: Float = 3.8
+        boostLock.lock()
+        let boostActive = boostEnabled
+        boostLock.unlock()
+        let baseMicGain: Float = boostActive ? 3.2 : 1.6
+        let maxMicGain: Float = boostActive ? 7.5 : 2.6
+        let targetLevel: Float = boostActive ? 0.36 : 0.24
+        let speechStart: Float = boostActive ? 0.0022 : 0.004
+        let speechSpan: Float = boostActive ? 0.006 : 0.010
+        let envAttack: Float = boostActive ? 0.015 : 0.008
+        let envRelease: Float = boostActive ? 0.00035 : 0.0005
+        let gainSmooth: Float = boostActive ? 0.0032 : 0.002
+        let gateOpen: Float = boostActive ? 0.0038 : 0.007
+        let gateClose: Float = boostActive ? 0.0012 : 0.0018
+        let gateFloor: Float = boostActive ? 0.15 : 0.22
+        let limiterKnee: Float = boostActive ? 0.72 : 0.78
+        let limiterHeadroom: Float = 0.98 - limiterKnee
         let useAntiAlias = step > 1.05
         while pos < maxPos {
             let raw: Float
@@ -5561,32 +5661,32 @@ final class PcmMicResampler {
             if absRaw > peakAbs { peakAbs = absRaw }
 
             // Continuous smoothed envelope & slew-limited gain (never snaps at zero-crossings)
-            let coeff: Float = absRaw > agcEnv ? 0.008 : 0.0005
+            let coeff: Float = absRaw > agcEnv ? envAttack : envRelease
             agcEnv += coeff * (absRaw - agcEnv)
 
-            let speechRatio = max(0.0, min(1.0, (agcEnv - 0.004) / 0.010))
-            let desiredAuto = min(maxMicGain, max(baseMicGain, 0.28 / max(0.012, agcEnv)))
+            let speechRatio = max(0.0, min(1.0, (agcEnv - speechStart) / speechSpan))
+            let desiredAuto = min(maxMicGain, max(baseMicGain, targetLevel / max(0.010, agcEnv)))
             let targetGain = baseMicGain + speechRatio * (desiredAuto - baseMicGain)
-            smoothMicGain += 0.002 * (targetGain - smoothMicGain)
+            smoothMicGain += gainSmooth * (targetGain - smoothMicGain)
 
-            // Smooth noise gate keeps quiet room pauses between words clean for tighter Opus VBR
+            // Smooth noise gate keeps quiet room pauses clean without boosting background hiss
             let targetGate: Float
-            if agcEnv >= 0.007 {
+            if agcEnv >= gateOpen {
                 targetGate = 1.0
-            } else if agcEnv <= 0.0018 {
-                targetGate = 0.22
+            } else if agcEnv <= gateClose {
+                targetGate = gateFloor
             } else {
-                targetGate = 0.22 + 0.78 * ((agcEnv - 0.0018) / 0.0052)
+                targetGate = gateFloor + (1.0 - gateFloor) * ((agcEnv - gateClose) / (gateOpen - gateClose))
             }
             micGateGain += 0.0025 * (targetGate - micGateGain)
 
             let boosted = raw * smoothMicGain * micGateGain
             // Soft-knee tanh limiter prevents harsh clipping so Opus stays crisp and distortion-free
             let limited: Float
-            if boosted > 0.78 {
-                limited = 0.78 + 0.20 * tanhf((boosted - 0.78) / 0.20)
-            } else if boosted < -0.78 {
-                limited = -0.78 + 0.20 * tanhf((boosted + 0.78) / 0.20)
+            if boosted > limiterKnee {
+                limited = limiterKnee + limiterHeadroom * tanhf((boosted - limiterKnee) / limiterHeadroom)
+            } else if boosted < -limiterKnee {
+                limited = -limiterKnee + limiterHeadroom * tanhf((boosted + limiterKnee) / limiterHeadroom)
             } else {
                 limited = boosted
             }
@@ -5623,6 +5723,10 @@ final class IosUdpAudioBridge {
     private var isSpeakerOn: Bool
     private var lastConfiguredSpeakerOn: Bool? = nil
     private var lastSpeakerChangeAt: CFAbsoluteTime = 0
+    private var speakerRequestId: UInt64 = 0
+    private var isEngineRunningFlag: Bool = false
+    private var micTapRetryScheduled: Bool = false
+    private var configChangeDebounceWork: DispatchWorkItem?
     private var running = false
     private var sourceAttached = false
     private var micTapInstalled = false
@@ -5645,6 +5749,7 @@ final class IosUdpAudioBridge {
         speakerOn: Bool,
         muted: Bool,
         aecEnabled: Bool,
+        micBoostEnabled: Bool = true,
         onFirstPacketReceived: (() -> Void)? = nil,
         onAudioWarning: ((String) -> Void)? = nil
     ) {
@@ -5654,12 +5759,11 @@ final class IosUdpAudioBridge {
         self.cipher = UdpAudioCipher(authToken: sessionToken)
         self.isMuted = muted
         self.isAecEnabled = aecEnabled
-        // Rely on AVAudioSession mode .voiceChat for hardware AEC instead of double-enabling
-        // inputNode.setVoiceProcessingEnabled(true), which stalls CallKit mic capture on iOS 16-18.
         self.useNodeVoiceProcessing = false
         self.isSpeakerOn = speakerOn
         self.onFirstPacketReceived = onFirstPacketReceived
         self.onAudioWarning = onAudioWarning
+        self.micResampler.setBoostEnabled(micBoostEnabled)
     }
 
     private static func makeConnection(hostIp: String, port: UInt16, bindLocalPort: Bool) -> NWConnection {
@@ -5698,63 +5802,91 @@ final class IosUdpAudioBridge {
         }
     }
 
+    func setMicBoostEnabled(_ enabled: Bool) {
+        micResampler.setBoostEnabled(enabled)
+    }
+
     func setSpeaker(_ speakerOn: Bool) {
         stateLock.lock()
-        let modeChanged = (self.lastConfiguredSpeakerOn != speakerOn)
         self.isSpeakerOn = speakerOn
+        self.lastConfiguredSpeakerOn = speakerOn
         self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
+        self.speakerRequestId &+= 1
+        let reqId = self.speakerRequestId
         let active = self.running
+        let aec = self.isAecEnabled
         stateLock.unlock()
 
         audioQueue.async { [weak self] in
             guard let self else { return }
-            self.configureAudioSession(speakerOn: speakerOn)
-            if active && (modeChanged || !self.engine.isRunning) {
-                self.rebindEngineForCurrentSession()
-            } else if active {
-                self.sourceNode?.volume = 1.0
-                self.engine.mainMixerNode.outputVolume = 1.0
+            let session = AVAudioSession.sharedInstance()
+            // Fast, crash-proof path: switch output port directly without stopping AVAudioEngine
+            // or flipping AVAudioSession.Mode between .voiceChat and .videoChat mid-call.
+            try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+            guard active else { return }
+            self.sourceNode?.volume = 1.0
+            self.engine.mainMixerNode.outputVolume = 1.0
+            if !self.engine.isRunning {
+                self.engine.prepare()
+                try? self.engine.start()
+                self.setEngineRunningFlag(self.engine.isRunning)
             }
-            // Verify the route at 180ms and 500ms in case CallKit / CoreAudio deferred port arbitration
-            for delaySec in [0.18, 0.50] {
-                self.audioQueue.asyncAfter(deadline: .now() + delaySec) { [weak self] in
-                    guard let self else { return }
+            // Single debounced verification in case CallKit/CoreAudio resisted overrideOutputAudioPort.
+            self.audioQueue.asyncAfter(deadline: .now() + 0.30) { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let isLatest = (self.speakerRequestId == reqId)
+                let stillActive = self.running
+                let desired = self.isSpeakerOn
+                self.stateLock.unlock()
+                guard isLatest, stillActive else { return }
+
+                let currentSession = AVAudioSession.sharedInstance()
+                let outputs = currentSession.currentRoute.outputs
+                let onSpeaker = outputs.contains { $0.portType == .builtInSpeaker }
+                let hasExternalOutput = outputs.contains {
+                    $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP ||
+                    $0.portType == .bluetoothLE || $0.portType == .headphones || $0.portType == .usbAudio
+                }
+                if !hasExternalOutput && desired != onSpeaker {
                     self.stateLock.lock()
-                    let desired = self.isSpeakerOn
-                    let stillActive = self.running
+                    self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
                     self.stateLock.unlock()
-                    guard stillActive else { return }
-                    let session = AVAudioSession.sharedInstance()
-                    let onSpeaker = session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
-                    if desired != onSpeaker || !self.engine.isRunning {
-                        self.stateLock.lock()
-                        self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
-                        self.lastConfiguredSpeakerOn = desired
-                        self.stateLock.unlock()
-                        if desired {
-                            // Fallback to .default mode with .defaultToSpeaker if .videoChat resisted speakerphone
-                            try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .defaultToSpeaker])
-                            try? session.setActive(true)
-                            try? session.overrideOutputAudioPort(.speaker)
-                        } else {
-                            try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
-                            try? session.setActive(true)
-                            try? session.overrideOutputAudioPort(.none)
-                        }
-                        self.rebindEngineForCurrentSession()
+                    if desired {
+                        try? currentSession.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .defaultToSpeaker])
+                        try? currentSession.setActive(true)
+                        try? currentSession.overrideOutputAudioPort(.speaker)
+                    } else {
+                        try? currentSession.setCategory(.playAndRecord, mode: aec ? .voiceChat : .default, options: [.allowBluetooth])
+                        try? currentSession.setActive(true)
+                        try? currentSession.overrideOutputAudioPort(.none)
                     }
                 }
+                self.sourceNode?.volume = 1.0
+                self.engine.mainMixerNode.outputVolume = 1.0
+                if !self.engine.isRunning {
+                    self.engine.prepare()
+                    try? self.engine.start()
+                    self.setEngineRunningFlag(self.engine.isRunning)
+                }
+                self.installMicTapIfReady(forceReinstall: false)
             }
         }
     }
 
-    /// Re-activates engine after CallKit activation, call connect, or route changes and
-    /// always reinstalls the mic tap so it can never remain bound to a dead pre-CallKit graph.
+    private func setEngineRunningFlag(_ value: Bool) {
+        stateLock.lock()
+        isEngineRunningFlag = value
+        stateLock.unlock()
+    }
+
+    /// Re-activates engine after CallKit activation or call connect and safely ensures the mic tap is live
+    /// without needlessly tearing down a healthy running graph.
     func ensureEngineRunning(speakerOn: Bool) {
         stateLock.lock()
         let active = running
-        let modeChanged = (self.lastConfiguredSpeakerOn != speakerOn)
         self.isSpeakerOn = speakerOn
+        self.lastConfiguredSpeakerOn = speakerOn
         stateLock.unlock()
         guard active else { return }
 
@@ -5765,14 +5897,15 @@ final class IosUdpAudioBridge {
             self.stateLock.unlock()
             guard stillActive else { return }
             self.configureAudioSession(speakerOn: speakerOn)
-            if modeChanged || !self.engine.isRunning {
-                self.rebindEngineForCurrentSession()
-            } else {
-                self.attachSourceNodeIfNeeded()
-                self.sourceNode?.volume = 1.0
-                self.engine.mainMixerNode.outputVolume = 1.0
-                self.installMicTapIfReady(forceReinstall: true)
+            self.attachSourceNodeIfNeeded()
+            self.sourceNode?.volume = 1.0
+            self.engine.mainMixerNode.outputVolume = 1.0
+            if !self.engine.isRunning {
+                self.engine.prepare()
+                try? self.engine.start()
+                self.setEngineRunningFlag(self.engine.isRunning)
             }
+            self.installMicTapIfReady(forceReinstall: false)
             self.sendSilenceKick()
         }
     }
@@ -5805,10 +5938,10 @@ final class IosUdpAudioBridge {
             guard stillActive else { return }
 
             self.configureAudioSession(speakerOn: speaker)
-            try? self.engine.inputNode.setVoiceProcessingEnabled(false)
             self.attachSourceNodeIfNeeded()
             self.engine.prepare()
             try? self.engine.start()
+            self.setEngineRunningFlag(self.engine.isRunning)
             self.receiveNextPacket()
 
             self.sendSilenceKick()
@@ -5855,35 +5988,27 @@ final class IosUdpAudioBridge {
         removeAudioObservers()
         let nc = NotificationCenter.default
         let configObs = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            self?.handleEngineOrRouteChanged(reinstallMic: true)
+            self?.scheduleEngineOrRouteRecovery(reinstallMic: true, applySession: false)
         }
         let routeObs = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
             guard let self else { return }
             let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             let reason = rawReason.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
-            // Only ignore self-triggered override/category route callbacks when engine is running on the desired route.
+            // Never read AVAudioEngine state off .main; inspect safely on audioQueue.
             if reason == .override || reason == .categoryChange || reason == .noSuitableRouteForCategory {
                 self.stateLock.lock()
                 let elapsed = CFAbsoluteTimeGetCurrent() - self.lastSpeakerChangeAt
-                let desiredSpeaker = self.isSpeakerOn
+                let engineUp = self.isEngineRunningFlag
                 self.stateLock.unlock()
-                let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-                let onSpeaker = outputs.contains { $0.portType == .builtInSpeaker }
-                let hasExternalOutput = outputs.contains {
-                    $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP ||
-                    $0.portType == .bluetoothLE || $0.portType == .headphones || $0.portType == .usbAudio
-                }
-                if elapsed < 0.8 && self.engine.isRunning && onSpeaker == desiredSpeaker {
+                if elapsed < 0.8 && engineUp {
                     return
                 }
-                if !self.engine.isRunning || (desiredSpeaker && !onSpeaker && !hasExternalOutput) {
-                    self.handleEngineOrRouteChanged(reinstallMic: true)
-                }
+                self.scheduleEngineOrRouteRecovery(reinstallMic: false, applySession: false)
                 return
             }
             let shouldReinstallMic = (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .routeConfigurationChange || reason == .wakeFromSleep)
             if shouldReinstallMic {
-                self.handleEngineOrRouteChanged(reinstallMic: true)
+                self.scheduleEngineOrRouteRecovery(reinstallMic: true, applySession: false)
             }
         }
         let interruptObs = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
@@ -5891,7 +6016,7 @@ final class IosUdpAudioBridge {
                   let typeVal = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: typeVal),
                   type == .ended else { return }
-            self.handleEngineOrRouteChanged(reinstallMic: true)
+            self.scheduleEngineOrRouteRecovery(reinstallMic: true, applySession: true)
         }
         observers = [configObs, routeObs, interruptObs]
     }
@@ -5902,26 +6027,67 @@ final class IosUdpAudioBridge {
             nc.removeObserver(obs)
         }
         observers.removeAll()
+        stateLock.lock()
+        let pending = configChangeDebounceWork
+        configChangeDebounceWork = nil
+        stateLock.unlock()
+        pending?.cancel()
     }
 
-    private func handleEngineOrRouteChanged(reinstallMic: Bool) {
+    private func scheduleEngineOrRouteRecovery(reinstallMic: Bool, applySession: Bool) {
         audioQueue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
             let active = self.running
-            let speaker = self.isSpeakerOn
+            let prev = self.configChangeDebounceWork
             self.stateLock.unlock()
+            prev?.cancel()
             guard active else { return }
+            let work = DispatchWorkItem { [weak self] in
+                self?.handleEngineOrRouteChanged(reinstallMic: reinstallMic, applySession: applySession)
+            }
+            self.stateLock.lock()
+            self.configChangeDebounceWork = work
+            self.stateLock.unlock()
+            self.audioQueue.asyncAfter(deadline: .now() + 0.14, execute: work)
+        }
+    }
 
-            self.configureAudioSession(speakerOn: speaker)
-            self.attachSourceNodeIfNeeded()
-            if reinstallMic {
-                self.installMicTapIfReady(forceReinstall: true)
+    private func handleEngineOrRouteChanged(reinstallMic: Bool, applySession: Bool) {
+        stateLock.lock()
+        let active = self.running
+        let speaker = self.isSpeakerOn
+        stateLock.unlock()
+        guard active else { return }
+
+        if applySession {
+            configureAudioSession(speakerOn: speaker)
+        } else {
+            let session = AVAudioSession.sharedInstance()
+            let outputs = session.currentRoute.outputs
+            let hasExternal = outputs.contains {
+                $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP ||
+                $0.portType == .bluetoothLE || $0.portType == .headphones || $0.portType == .usbAudio
             }
-            if !self.engine.isRunning {
-                self.engine.prepare()
-                try? self.engine.start()
+            if !hasExternal {
+                let onSpeaker = outputs.contains { $0.portType == .builtInSpeaker }
+                if onSpeaker != speaker {
+                    try? session.overrideOutputAudioPort(speaker ? .speaker : .none)
+                }
             }
+        }
+        attachSourceNodeIfNeeded()
+        sourceNode?.volume = 1.0
+        engine.mainMixerNode.outputVolume = 1.0
+        if !engine.isRunning {
+            engine.prepare()
+            try? engine.start()
+            setEngineRunningFlag(engine.isRunning)
+        }
+        if reinstallMic {
+            installMicTapIfReady(forceReinstall: true)
+        } else {
+            installMicTapIfReady(forceReinstall: false)
         }
     }
 
@@ -5959,15 +6125,14 @@ final class IosUdpAudioBridge {
                 self.onAudioWarning?("Allow Microphone in iPhone Settings to send voice.")
                 return
             }
-            // Restart engine cleanly if tap stalled OR delivered only all-zero digital silence.
-            if callbacks == 0 || attempts == 2 || attempts == 4 || attempts == 8 {
+            if callbacks == 0 || attempts == 4 || attempts == 8 {
                 self.restartEngineWithoutNodeVoiceProcessing(speakerOn: speaker)
             } else {
-                self.configureAudioSession(speakerOn: speaker)
-                self.installMicTapIfReady(forceReinstall: true)
+                self.installMicTapIfReady(forceReinstall: callbacks == 0)
                 if !self.engine.isRunning {
                     self.engine.prepare()
                     try? self.engine.start()
+                    self.setEngineRunningFlag(self.engine.isRunning)
                 }
             }
         }
@@ -5983,7 +6148,7 @@ final class IosUdpAudioBridge {
 
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        try? engine.inputNode.setVoiceProcessingEnabled(false)
+        setEngineRunningFlag(false)
         micResampler.reset()
         configureAudioSession(speakerOn: speakerOn)
         attachSourceNodeIfNeeded()
@@ -5991,27 +6156,7 @@ final class IosUdpAudioBridge {
         engine.mainMixerNode.outputVolume = 1.0
         engine.prepare()
         try? engine.start()
-        stateLock.lock()
-        micTapInstalled = false
-        stateLock.unlock()
-        installMicTapIfReady(forceReinstall: true)
-    }
-
-    private func rebindEngineForCurrentSession() {
-        stateLock.lock()
-        let active = running
-        stateLock.unlock()
-        guard active else { return }
-
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        try? engine.inputNode.setVoiceProcessingEnabled(false)
-        micResampler.reset()
-        attachSourceNodeIfNeeded()
-        sourceNode?.volume = 1.0
-        engine.mainMixerNode.outputVolume = 1.0
-        engine.prepare()
-        try? engine.start()
+        setEngineRunningFlag(engine.isRunning)
         stateLock.lock()
         micTapInstalled = false
         stateLock.unlock()
@@ -6058,8 +6203,31 @@ final class IosUdpAudioBridge {
         if alreadyInstalled && !forceReinstall { return }
 
         let input = engine.inputNode
-        let inputFormat = input.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+        let hwFormat = input.inputFormat(forBus: 0)
+        let outFormat = input.outputFormat(forBus: 0)
+        let formatsValid =
+            hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 &&
+            outFormat.sampleRate > 0 && outFormat.channelCount > 0 &&
+            hwFormat.sampleRate == outFormat.sampleRate &&
+            hwFormat.channelCount == outFormat.channelCount
+        guard formatsValid else {
+            stateLock.lock()
+            micTapInstalled = false
+            let shouldSchedule = !micTapRetryScheduled
+            if shouldSchedule { micTapRetryScheduled = true }
+            stateLock.unlock()
+            if shouldSchedule {
+                audioQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self else { return }
+                    self.stateLock.lock()
+                    self.micTapRetryScheduled = false
+                    let stillActive = self.running
+                    self.stateLock.unlock()
+                    if stillActive {
+                        self.installMicTapIfReady(forceReinstall: true)
+                    }
+                }
+            }
             return
         }
 
@@ -6069,8 +6237,9 @@ final class IosUdpAudioBridge {
         micTapInstalled = true
         stateLock.unlock()
 
-        // 960 frames at 48 kHz = exact 20 ms frame boundary matching UDP Opus packets cleanly
-        input.installTap(onBus: 0, bufferSize: 960, format: nil) { [weak self] buffer, _ in
+        // 960 frames at 48 kHz = exact 20 ms frame boundary matching UDP Opus packets cleanly.
+        // Pass validated explicit outFormat (matching hwFormat) so installTap never throws NSException.
+        input.installTap(onBus: 0, bufferSize: 960, format: outFormat) { [weak self] buffer, _ in
             guard let self else { return }
             self.stateLock.lock()
             let shouldSend = self.running && !self.isMuted
@@ -6092,6 +6261,7 @@ final class IosUdpAudioBridge {
         if !engine.isRunning {
             engine.prepare()
             try? engine.start()
+            setEngineRunningFlag(engine.isRunning)
         }
     }
 
@@ -6120,12 +6290,14 @@ final class IosUdpAudioBridge {
 
         removeAudioObservers()
         activeConn.cancel()
+        setEngineRunningFlag(false)
         audioQueue.async { [weak self] in
             guard let self else { return }
             self.micHealthTimer?.cancel()
             self.micHealthTimer = nil
             self.engine.inputNode.removeTap(onBus: 0)
             self.engine.stop()
+            self.setEngineRunningFlag(false)
             if let node = self.sourceNode {
                 self.engine.detach(node)
                 self.sourceNode = nil
@@ -6194,36 +6366,32 @@ final class IosUdpAudioBridge {
         self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
         self.lastConfiguredSpeakerOn = speakerOn
         stateLock.unlock()
-        // Use Apple's native loudspeaker-default .videoChat mode for speakerphone (with hardware AEC)
-        // and earpiece-default .voiceChat mode for receiver. Avoid mixing .defaultToSpeaker into .voiceChat.
-        let mode: AVAudioSession.Mode = aec ? (speakerOn ? .videoChat : .voiceChat) : .default
-        let options: AVAudioSession.CategoryOptions = aec
-            ? [.allowBluetooth]
-            : (speakerOn ? [.allowBluetooth, .defaultToSpeaker] : [.allowBluetooth])
+        // Stay on .voiceChat consistently for hardware AEC + CallKit stability;
+        // toggle speaker via .defaultToSpeaker + overrideOutputAudioPort without mid-call mode churn.
+        let mode: AVAudioSession.Mode = aec ? .voiceChat : .default
+        let options: AVAudioSession.CategoryOptions = speakerOn
+            ? [.allowBluetooth, .defaultToSpeaker]
+            : [.allowBluetooth]
         do {
             try session.setCategory(.playAndRecord, mode: mode, options: options)
         } catch {
-            let fallbackOptions: AVAudioSession.CategoryOptions = speakerOn
-                ? [.allowBluetooth, .defaultToSpeaker]
-                : [.allowBluetooth]
-            try? session.setCategory(.playAndRecord, mode: .default, options: fallbackOptions)
+            try? session.setCategory(.playAndRecord, mode: .default, options: options)
         }
         try? session.setPreferredSampleRate(ActorConstants.sampleRate)
         try? session.setPreferredIOBufferDuration(0.02)
         if session.isInputAvailable {
             try? session.setPreferredInputNumberOfChannels(1)
-        }
-        try? session.setActive(true)
-        // Prefer built-in iPhone mic when no external Bluetooth/wired mic is connected so uplink never stalls silent
-        if session.isInputAvailable {
             let currentInputs = session.currentRoute.inputs
             let hasExternalInput = currentInputs.contains {
                 $0.portType == .bluetoothHFP || $0.portType == .headsetMic || $0.portType == .usbAudio
             }
-            if !hasExternalInput, let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            let alreadyBuiltIn = currentInputs.contains { $0.portType == .builtInMic }
+            if !hasExternalInput && !alreadyBuiltIn,
+               let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
                 try? session.setPreferredInput(builtInMic)
             }
         }
+        try? session.setActive(true)
         do {
             try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
         } catch {

@@ -167,6 +167,7 @@ class GatewayForegroundService : Service() {
     private val pendingRoles = ConcurrentHashMap<WebSocket, String>()
     private val clientRoles = ConcurrentHashMap<WebSocket, String>()
     private val clientLastSeenMs = ConcurrentHashMap<WebSocket, Long>()
+    private val clientOnHotspot = ConcurrentHashMap<WebSocket, Boolean>()
     private val clientSyncJobs = ConcurrentHashMap<WebSocket, Job>()
     private val mirrorSubscribers = ConcurrentHashMap.newKeySet<WebSocket>()
     private lateinit var screenMirrorManager: ScreenMirrorManager
@@ -182,6 +183,7 @@ class GatewayForegroundService : Service() {
     @Volatile private var lastPushedSmsTimestampMs: Long = 0L
     @Volatile private var lastPushedCallLogTimestampMs: Long = 0L
     @Volatile private var pendingPostCallDeltaSync: Boolean = false
+    @Volatile private var lastBroadcastDeviceState: DeviceControlSnapshot? = null
 
     private fun isCallBusy(): Boolean {
         val s = TelecomStateRegistry.callState.value
@@ -278,7 +280,7 @@ class GatewayForegroundService : Service() {
                     serviceScope,
                     muteHardware = true,
                     keepUplinkUnmuted = true,
-                    muteAndroidMic = true
+                    muteAndroidMic = prefs.isMuteAndroidMicDuringRelay()
                 )
                 val label = if (route == 8) "SPEAKER" else "EARPIECE"
                 appendLog("Re-locked audio silence after ROM switched route to $label.")
@@ -552,6 +554,8 @@ class GatewayForegroundService : Service() {
         pendingRoles.clear()
         clientRoles.clear()
         clientLastSeenMs.clear()
+        clientOnHotspot.clear()
+        clientOnHotspot.clear()
         restoreNormalAudioMode()
         setAndroidMicMutedForConnection(false)
         TelecomStateRegistry.isActorConnected = false
@@ -649,12 +653,40 @@ class GatewayForegroundService : Service() {
         refreshChecklist()
     }
 
+    private fun isSocketOnHotspot(conn: WebSocket): Boolean {
+        val localAddr = runCatching { conn.localSocketAddress?.address }.getOrNull()
+        val remoteIp = runCatching { conn.remoteSocketAddress?.address?.hostAddress }.getOrNull().orEmpty()
+        if (localAddr != null) {
+            val ifaceName = runCatching { NetworkInterface.getByInetAddress(localAddr)?.name }
+                .getOrNull()
+                ?.lowercase()
+                .orEmpty()
+            if (ifaceName.startsWith("ap") ||
+                ifaceName.startsWith("swlan") ||
+                ifaceName.startsWith("softap") ||
+                ifaceName.startsWith("wlan1") ||
+                ifaceName.startsWith("rndis") ||
+                ifaceName.startsWith("tether")
+            ) {
+                return true
+            }
+        }
+        return remoteIp.startsWith("192.168.43.") ||
+            remoteIp.startsWith("192.168.137.") ||
+            remoteIp.startsWith("192.168.225.")
+    }
+
+    private fun isClientConnectedViaHotspot(): Boolean {
+        return authenticatedClients.keys.any { clientOnHotspot[it] == true }
+    }
+
     private fun startSmartNetworkManager() {
         if (smartNetworkManager == null) {
             smartNetworkManager = SmartNetworkManager(
                 context = this,
                 prefs = prefs,
                 isActorConnected = { hasCallClientConnected() || authenticatedClients.isNotEmpty() },
+                isConnectedViaHotspot = { isClientConnectedViaHotspot() },
                 isInActiveCall = {
                     val s = TelecomStateRegistry.callState.value
                     s == CallState.DIALING || s == CallState.RINGING || s == CallState.ACTIVE
@@ -747,26 +779,73 @@ class GatewayForegroundService : Service() {
 
             override fun onLost(network: Network) {
                 smartNetworkManager?.onNetworkChanged()
-                if (authenticatedClients.isEmpty()) return
-                // Probe open sockets gently on Wi-Fi loss instead of tearing down healthy links
-                val dead = mutableListOf<WebSocket>()
+                if (authenticatedClients.isEmpty()) {
+                    // No client connected — wake Hotspot recovery immediately!
+                    smartNetworkManager?.onActorDisconnected()
+                    return
+                }
+                // Actively probe open sockets right on Wi-Fi loss; if no pong/message returns
+                // within 1.8s, close the half-open TCP socket so Hotspot opens immediately
+                // instead of waiting 2-5 minutes for a kernel/WebSocket timeout.
+                val lostAt = System.currentTimeMillis()
+                val deadNow = mutableListOf<WebSocket>()
+                val probed = mutableListOf<WebSocket>()
                 authenticatedClients.keys.forEach { ws ->
                     if (!ws.isOpen) {
-                        dead.add(ws)
+                        deadNow.add(ws)
                     } else {
+                        probed.add(ws)
                         runCatching { ws.sendPing() }
+                        safeSend(
+                            ws,
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "HEARTBEAT",
+                                    deviceId = _state.value.deviceId,
+                                    timestamp = lostAt
+                                )
+                            )
+                        )
                     }
                 }
-                if (dead.isNotEmpty()) {
-                    dead.forEach { deadWs ->
+                if (deadNow.isNotEmpty()) {
+                    deadNow.forEach { deadWs ->
                         clientSyncJobs.remove(deadWs)?.cancel()
+                        mirrorSubscribers.remove(deadWs)
                         authenticatedClients.remove(deadWs)
                         pendingRoles.remove(deadWs)
                         clientRoles.remove(deadWs)
                         clientLastSeenMs.remove(deadWs)
+                        clientOnHotspot.remove(deadWs)
+                        clientOnHotspot.remove(deadWs)
                         runCatching { deadWs.close() }
                     }
+                    stopMirrorIfNoSubscribers()
                     handleAllClientsLostIfEmpty()
+                }
+                if (probed.isNotEmpty()) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        delay(1_800L)
+                        val staleAfterLoss = probed.filter { ws ->
+                            authenticatedClients.containsKey(ws) &&
+                                (!ws.isOpen || (clientLastSeenMs[ws] ?: 0L) < lostAt)
+                        }
+                        if (staleAfterLoss.isNotEmpty()) {
+                            appendLog("Wi-Fi lost and iPhone stopped responding — opening Hotspot immediately.")
+                            staleAfterLoss.forEach { deadWs ->
+                                clientSyncJobs.remove(deadWs)?.cancel()
+                                mirrorSubscribers.remove(deadWs)
+                                authenticatedClients.remove(deadWs)
+                                pendingRoles.remove(deadWs)
+                                clientRoles.remove(deadWs)
+                                clientLastSeenMs.remove(deadWs)
+                                clientOnHotspot.remove(deadWs)
+                                runCatching { deadWs.close() }
+                            }
+                            stopMirrorIfNoSubscribers()
+                            handleAllClientsLostIfEmpty()
+                        }
+                    }
                 }
             }
         }
@@ -780,9 +859,9 @@ class GatewayForegroundService : Service() {
 
     private fun startSimSignalPolling() {
         simPollJob?.cancel()
-        simPollJob = serviceScope.launch {
+        simPollJob = serviceScope.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(2500)
+                delay(2000)
                 val nextSlots = SimStatusHelper.readSimSlots(this@GatewayForegroundService)
                 if (nextSlots != _state.value.simSlots) {
                     val primary = nextSlots.firstOrNull { it.ready } ?: nextSlots.firstOrNull()
@@ -792,6 +871,31 @@ class GatewayForegroundService : Service() {
                         simCarrier = primary?.carrier ?: "No SIM"
                     )
                     broadcastHostStatus()
+                }
+                // Live-sync Android toggle/battery/screen changes to iPhone app, widgets, and Control Center.
+                if (authenticatedClients.isNotEmpty()) {
+                    runCatching {
+                        val snap = DeviceControlHelper.getState(this@GatewayForegroundService)
+                        val prev = lastBroadcastDeviceState
+                        if (prev == null ||
+                            prev.mobileDataEnabled != snap.mobileDataEnabled ||
+                            prev.dataSimSlot != snap.dataSimSlot ||
+                            prev.hotspotEnabled != snap.hotspotEnabled ||
+                            prev.wifiEnabled != snap.wifiEnabled ||
+                            prev.bluetoothEnabled != snap.bluetoothEnabled ||
+                            prev.airplaneModeEnabled != snap.airplaneModeEnabled ||
+                            prev.flashlightEnabled != snap.flashlightEnabled ||
+                            prev.ringerMode != snap.ringerMode ||
+                            prev.batteryPercent != snap.batteryPercent ||
+                            prev.batteryCharging != snap.batteryCharging ||
+                            prev.screenOn != snap.screenOn
+                        ) {
+                            lastBroadcastDeviceState = snap
+                            broadcastSignaling(buildDeviceStateEnvelope(snap, null, true))
+                        }
+                    }
+                } else {
+                    lastBroadcastDeviceState = null
                 }
             }
         }
@@ -881,7 +985,7 @@ class GatewayForegroundService : Service() {
         val server = TrrnWebSocketServer(InetSocketAddress(TrrnConstants.WS_PORT))
         server.isReuseAddr = true
         server.isTcpNoDelay = true
-        server.connectionLostTimeout = 120
+        server.connectionLostTimeout = 18
         server.start()
         wsServer = server
         startClientWatchdog()
@@ -891,13 +995,13 @@ class GatewayForegroundService : Service() {
         clientWatchdogJob?.cancel()
         clientWatchdogJob = serviceScope.launch {
             while (isActive) {
-                delay(4000L)
+                delay(2000L)
                 ensureLocksHeld()
                 val now = System.currentTimeMillis()
                 if (authenticatedClients.isNotEmpty()) {
                     val inLiveCall = isCallBusy()
-                    val probeIdleMs = 15_000L
-                    val maxIdleMs = if (inLiveCall) 90_000L else 120_000L
+                    val probeIdleMs = 6_000L
+                    val maxIdleMs = if (inLiveCall) 25_000L else 12_000L
                     val stale = mutableListOf<WebSocket>()
                     authenticatedClients.keys.forEach { ws ->
                         val last = clientLastSeenMs[ws] ?: 0L
@@ -928,6 +1032,7 @@ class GatewayForegroundService : Service() {
                         pendingRoles.remove(deadWs)
                         clientRoles.remove(deadWs)
                         clientLastSeenMs.remove(deadWs)
+                        clientOnHotspot.remove(deadWs)
                     }
                     if (stale.isNotEmpty()) {
                         stopMirrorIfNoSubscribers()
@@ -1140,10 +1245,11 @@ class GatewayForegroundService : Service() {
     }
 
     private fun engageSilentRelayAudioMode(silenceIncomingRing: Boolean = false) {
-        val muteAndroid = TelecomStateRegistry.isActorConnected || prefs.isMuteAndroidMicDuringRelay()
-        if (muteAndroid) {
-            setAndroidMicMutedForConnection(true)
-        }
+        val muteAndroid = prefs.isMuteAndroidMicDuringRelay()
+        // Never force AudioManager.isMicrophoneMute=true by default: on MediaTek/Qualcomm
+        // it mutes the modem TX uplink (blocking iPhone mic audio). VirtualAudioRouter
+        // isolates Android's physical room mic at the hardware mixer level instead.
+        setAndroidMicMutedForConnection(muteAndroid)
         virtualAudioRouter.engageSilence(
             scope = serviceScope,
             muteHardware = prefs.isMuteActualHardwareDuringCall(),
@@ -1161,8 +1267,7 @@ class GatewayForegroundService : Service() {
 
     private fun restoreNormalAudioMode() {
         virtualAudioRouter.restore(serviceScope)
-        // While iPhone remains paired, keep Android's physical mic muted automatically.
-        setAndroidMicMutedForConnection(TelecomStateRegistry.isActorConnected)
+        setAndroidMicMutedForConnection(false)
         _state.value = _state.value.copy(
             virtualHeadphoneActive = false,
             audioRouteNote = virtualAudioRouter.lastRouteNote
@@ -1308,7 +1413,7 @@ class GatewayForegroundService : Service() {
                         muteHardware = prefs.isMuteActualHardwareDuringCall(),
                         enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
                         keepUplinkUnmuted = true,
-                        muteAndroidMic = TelecomStateRegistry.isActorConnected || prefs.isMuteAndroidMicDuringRelay(),
+                        muteAndroidMic = prefs.isMuteAndroidMicDuringRelay(),
                         uplinkUsesVoiceStream = audioBridge.isUplinkUsingVoiceStream()
                     )
                     _state.value = _state.value.copy(
@@ -1338,7 +1443,7 @@ class GatewayForegroundService : Service() {
                         muteHardware = prefs.isMuteActualHardwareDuringCall(),
                         enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
                         keepUplinkUnmuted = true,
-                        muteAndroidMic = TelecomStateRegistry.isActorConnected || prefs.isMuteAndroidMicDuringRelay(),
+                        muteAndroidMic = prefs.isMuteAndroidMicDuringRelay(),
                         uplinkUsesVoiceStream = audioBridge.isUplinkUsingVoiceStream()
                     )
                     _state.value = _state.value.copy(
@@ -2030,30 +2135,36 @@ class GatewayForegroundService : Service() {
                             pendingRoles.remove(oldWs)
                             clientRoles.remove(oldWs)
                             clientLastSeenMs.remove(oldWs)
+                            clientOnHotspot.remove(oldWs)
                             runCatching { oldWs.close(1000, "replaced") }
                         }
                         clientRoles[conn] = role
                         authenticatedClients[conn] = clientId
                         clientLastSeenMs[conn] = System.currentTimeMillis()
+                        clientOnHotspot[conn] = isSocketOnHotspot(conn)
+                        smartNetworkManager?.onNetworkChanged()
                         if (!isMessagesOnly) {
                             val liveCallAtAuth = TelecomStateRegistry.callState.value
                             if (isCallStateLive(liveCallAtAuth)) {
                                 // Call was already ringing or active on Android before iPhone connected — never pass it to iPhone.
                                 androidLocalCallOnly = true
                                 TelecomStateRegistry.isActorConnected = true
-                                setAndroidMicMutedForConnection(true)
+                                setAndroidMicMutedForConnection(false)
                                 appendLog("iPhone connected during an active Android call — keeping that call on Android only until ended.")
                             } else {
                                 androidLocalCallOnly = false
                                 TelecomStateRegistry.isActorConnected = true
-                                setAndroidMicMutedForConnection(true)
+                                // Clear any stale OS mic mute so iPhone mic uplink is never blocked on MediaTek/Qualcomm.
+                                setAndroidMicMutedForConnection(prefs.isMuteAndroidMicDuringRelay())
                                 syncDefaultDialerImmediate("AUTH", refreshAfter = replacedSockets.isEmpty())
                             }
                         }
                         prefs.setGatewayBound(true)
-                        val connectedSsid = smartNetworkManager?.readCurrentWifiSsid()
-                        if (!connectedSsid.isNullOrBlank()) {
-                            prefs.rememberSharedWifiSsid(connectedSsid)
+                        if (clientOnHotspot[conn] != true) {
+                            val connectedSsid = smartNetworkManager?.readCurrentWifiSsid()
+                            if (!connectedSsid.isNullOrBlank()) {
+                                prefs.rememberSharedWifiSsid(connectedSsid)
+                            }
                         }
                         // Pre-seed UDP target only from Phone/call clients so Messages never hijacks call audio
                         if (!isMessagesOnly) {
@@ -2525,6 +2636,7 @@ class GatewayForegroundService : Service() {
                         val (ok, msg) = DeviceControlHelper.executeAction(this@GatewayForegroundService, action, value)
                         appendLog("Remote control '$action'=${value ?: ""}: $msg")
                         val snap = DeviceControlHelper.getState(this@GatewayForegroundService, statusMessage = msg)
+                        lastBroadcastDeviceState = snap
                         broadcastSignaling(buildDeviceStateEnvelope(snap, reqId, ok))
                     }
                 }
@@ -2899,6 +3011,7 @@ class GatewayForegroundService : Service() {
             pendingRoles.remove(conn)
             clientRoles.remove(conn)
             clientLastSeenMs.remove(conn)
+            clientOnHotspot.remove(conn)
             if (wasPresent) {
                 handleAllClientsLostIfEmpty()
             }
@@ -2918,6 +3031,7 @@ class GatewayForegroundService : Service() {
                 pendingRoles.remove(conn)
                 clientRoles.remove(conn)
                 clientLastSeenMs.remove(conn)
+                clientOnHotspot.remove(conn)
                 if (wasPresent) {
                     handleAllClientsLostIfEmpty()
                 }

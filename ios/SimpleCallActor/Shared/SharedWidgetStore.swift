@@ -287,6 +287,7 @@ enum SharedWidgetStore {
     static func saveControlState(_ snapshot: WidgetControlSnapshot, reloadWidgets: Bool = true) {
         if let data = try? JSONEncoder().encode(snapshot) {
             defaults.set(data, forKey: controlSnapshotKey)
+            defaults.synchronize()
         }
         #if canImport(WidgetKit)
         if reloadWidgets {
@@ -295,6 +296,10 @@ enum SharedWidgetStore {
             #if compiler(>=6.0)
             if #available(iOS 18.0, iOSApplicationExtension 18.0, *) {
                 ControlCenter.shared.reloadControls(ofKind: "AndroidMobileDataControlWidget")
+                ControlCenter.shared.reloadControls(ofKind: "AndroidDataSimSwitchControlWidget")
+                ControlCenter.shared.reloadControls(ofKind: "AndroidDataSim1ControlWidget")
+                ControlCenter.shared.reloadControls(ofKind: "AndroidDataSim2ControlWidget")
+                ControlCenter.shared.reloadAllControls()
             }
             #endif
         }
@@ -303,6 +308,7 @@ enum SharedWidgetStore {
     }
 
     static func loadControlState() -> WidgetControlSnapshot {
+        defaults.synchronize()
         guard let data = defaults.data(forKey: controlSnapshotKey),
               let decoded = try? JSONDecoder().decode(WidgetControlSnapshot.self, from: data) else {
             return .empty
@@ -318,6 +324,7 @@ enum SharedWidgetStore {
         queue.append(SharedControlCommand(id: UUID().uuidString, action: action, value: value, createdAtMs: nowMs))
         if let data = try? JSONEncoder().encode(queue) {
             defaults.set(data, forKey: pendingCommandKey)
+            defaults.synchronize()
         }
         var optimistic = loadControlState()
         optimistic.applyOptimistic(action: action, value: value)
@@ -326,6 +333,7 @@ enum SharedWidgetStore {
     }
 
     static func loadPendingCommands() -> [SharedControlCommand] {
+        defaults.synchronize()
         guard let data = defaults.data(forKey: pendingCommandKey),
               let decoded = try? JSONDecoder().decode([SharedControlCommand].self, from: data) else {
             return []
@@ -342,6 +350,7 @@ enum SharedWidgetStore {
         let items = loadPendingCommands()
         if !items.isEmpty {
             defaults.removeObject(forKey: pendingCommandKey)
+            defaults.synchronize()
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         return items.filter { nowMs - $0.createdAtMs < pendingCommandTtlMs }

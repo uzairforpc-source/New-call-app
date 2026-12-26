@@ -213,6 +213,74 @@ enum SmsTonePreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum AppThemeMode: String, CaseIterable, Identifiable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return "System (Auto)"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+enum AppAccentTheme: String, CaseIterable, Identifiable {
+    case green = "green"
+    case blue = "blue"
+    case indigo = "indigo"
+    case teal = "teal"
+    case orange = "orange"
+    case rose = "rose"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .green: return "Classic Green"
+        case .blue: return "Ocean Blue"
+        case .indigo: return "Indigo"
+        case .teal: return "Teal"
+        case .orange: return "Sunset Orange"
+        case .rose: return "Rose"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .green: return Color(red: 0.20, green: 0.78, blue: 0.35)
+        case .blue: return Color(red: 0.00, green: 0.48, blue: 1.00)
+        case .indigo: return Color(red: 0.35, green: 0.34, blue: 0.84)
+        case .teal: return Color(red: 0.08, green: 0.65, blue: 0.68)
+        case .orange: return Color(red: 0.96, green: 0.52, blue: 0.12)
+        case .rose: return Color(red: 0.90, green: 0.25, blue: 0.42)
+        }
+    }
+
+    var deepColor: Color {
+        switch self {
+        case .green: return Color(red: 0.08, green: 0.50, blue: 0.24)
+        case .blue: return Color(red: 0.00, green: 0.34, blue: 0.78)
+        case .indigo: return Color(red: 0.24, green: 0.22, blue: 0.66)
+        case .teal: return Color(red: 0.05, green: 0.46, blue: 0.50)
+        case .orange: return Color(red: 0.76, green: 0.36, blue: 0.06)
+        case .rose: return Color(red: 0.70, green: 0.14, blue: 0.30)
+        }
+    }
+}
+
 enum IncomingVibratePattern: String, CaseIterable, Identifiable {
     case longCall = "long_call"
     case classic = "classic"

@@ -375,6 +375,9 @@ struct MessagesWidgetBundle18: WidgetBundle {
         AndroidDataLiveActivity()
         #endif
         AndroidMobileDataControlWidget()
+        AndroidDataSimSwitchControlWidget()
+        AndroidDataSim1ControlWidget()
+        AndroidDataSim2ControlWidget()
     }
 }
 #endif

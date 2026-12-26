@@ -50,7 +50,8 @@ struct SimpleCallActorApp: App {
         WindowGroup {
             ActorRootView(client: client)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .preferredColorScheme(client.isInCall ? .dark : .light)
+                .preferredColorScheme(client.isInCall ? .dark : client.appThemeMode.colorScheme)
+                .tint(client.appAccentTheme.color)
                 .onOpenURL { url in
                     client.handleIncomingUrl(url)
                 }

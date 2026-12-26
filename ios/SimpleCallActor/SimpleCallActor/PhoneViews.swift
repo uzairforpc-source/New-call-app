@@ -25,7 +25,6 @@ struct ActorRootView: View {
             client.markRecentsSeen()
             client.syncCallLog()
         } else if index == 3 {
-            client.markMessagesRead()
             client.syncMessages()
         } else if index == 5 {
             client.requestDeviceState()
@@ -96,6 +95,7 @@ struct ActorRootView: View {
                                 isKeypadExpanded: isKeypadExpanded,
                                 missedBadge: client.missedCallsCount,
                                 messagesBadge: client.unreadMessagesCount,
+                                activeColor: client.appAccentTheme.color,
                                 onSelect: selectTab
                             )
                         }
@@ -156,7 +156,7 @@ struct ActorRootView: View {
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: client.activeReplyBubble?.id)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background((client.isInCall ? Color(red: 0.07, green: 0.11, blue: 0.18) : Color.white).ignoresSafeArea())
+        .background((client.isInCall ? Color(red: 0.07, green: 0.11, blue: 0.18) : Color(.systemBackground)).ignoresSafeArea())
         .onChange(of: client.callState) { next in
             if next == .idle {
                 dialNumber = ""
@@ -985,7 +985,7 @@ struct IosKeypadView: View {
                         .font(.system(size: 30))
                         .foregroundColor(.white)
                         .frame(width: 78, height: 78)
-                        .background(client.canPlaceCalls ? Color(red: 0.20, green: 0.78, blue: 0.35) : Color.gray.opacity(0.45))
+                        .background(client.canPlaceCalls ? client.appAccentTheme.color : Color.gray.opacity(0.45))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -997,7 +997,7 @@ struct IosKeypadView: View {
             .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.white.ignoresSafeArea(edges: .top))
+        .background(Color(.systemBackground).ignoresSafeArea(edges: .top))
     }
 
     private var selectedSimLabel: String {
@@ -1090,9 +1090,8 @@ private struct ActorBottomTabBar: View {
     let isKeypadExpanded: Bool
     let missedBadge: Int
     let messagesBadge: Int
+    var activeColor: Color = Color(red: 0.20, green: 0.78, blue: 0.35)
     let onSelect: (Int) -> Void
-
-    private let activeColor = Color(red: 0.20, green: 0.78, blue: 0.35)
 
     private struct TabItemMeta {
         let index: Int
@@ -1705,7 +1704,7 @@ struct IosMessagesView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "lock.shield.fill")
                             .font(.title3)
-                            .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                            .foregroundColor(client.appAccentTheme.deepColor)
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 6) {
                                 Text("\(otp.brand) OTP")
@@ -1713,7 +1712,7 @@ struct IosMessagesView: View {
                                     .foregroundColor(.primary)
                                 Text(otp.code)
                                     .font(.subheadline.monospacedDigit().bold())
-                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                    .foregroundColor(client.appAccentTheme.deepColor)
                             }
                             Text(copiedOtpId == otp.id || otp.copiedAutomatically ? "Copied to clipboard — ready to paste" : "Tap Copy to paste into your banking app")
                                 .font(.caption2)
@@ -1726,7 +1725,7 @@ struct IosMessagesView: View {
                         }
                         .font(.caption.bold())
                         .buttonStyle(.borderedProminent)
-                        .tint(Color(red: 0.12, green: 0.75, blue: 0.30))
+                        .tint(client.appAccentTheme.color)
                         Button {
                             client.dismissLatestOtp()
                         } label: {
@@ -1739,7 +1738,10 @@ struct IosMessagesView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
-                    .background(Color(red: 0.92, green: 0.99, blue: 0.94))
+                    .background(Color(.secondarySystemBackground))
+                    .overlay(alignment: .bottom) {
+                        Divider()
+                    }
                 }
                 List {
                     if filteredThreads.isEmpty {
@@ -1757,18 +1759,14 @@ struct IosMessagesView: View {
                             let isPinned = client.isThreadPinned(address: thread.address)
                             let isUnread = client.isThreadUnread(address: thread.address)
                             NavigationLink(value: thread.address) {
-                                HStack(alignment: .top, spacing: 10) {
+                                HStack(alignment: .center, spacing: 12) {
                                     Circle()
-                                        .fill(isUnread ? Color(red: 0.20, green: 0.78, blue: 0.35) : Color.clear)
-                                        .frame(width: 9, height: 9)
-                                        .padding(.top, 16)
-                                    Circle()
-                                        .fill(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(isUnread ? 0.28 : 0.18))
+                                        .fill(client.appAccentTheme.color.opacity(isUnread ? 0.28 : 0.18))
                                         .frame(width: 40, height: 40)
                                         .overlay(
                                             Image(systemName: hasLatestOtp ? "key.fill" : (thread.latest.direction == "out" ? "arrow.up.right" : "arrow.down.left"))
                                                 .font(.caption.bold())
-                                                .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                .foregroundColor(client.appAccentTheme.deepColor)
                                         )
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack(spacing: 5) {
@@ -1779,21 +1777,21 @@ struct IosMessagesView: View {
                                             if isPinned {
                                                 Image(systemName: "pin.fill")
                                                     .font(.system(size: 11, weight: .semibold))
-                                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                    .foregroundColor(client.appAccentTheme.deepColor)
                                             }
                                             if hasLatestOtp {
                                                 Text("OTP")
                                                     .font(.system(size: 10, weight: .bold))
-                                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                    .foregroundColor(client.appAccentTheme.deepColor)
                                                     .padding(.horizontal, 5)
                                                     .padding(.vertical, 1)
-                                                    .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
+                                                    .background(client.appAccentTheme.color.opacity(0.18))
                                                     .cornerRadius(4)
                                             }
                                             Spacer()
                                             Text("SIM \(thread.latest.simSlot + 1)")
                                                 .font(.caption2)
-                                                .foregroundColor(isUnread ? Color(red: 0.08, green: 0.50, blue: 0.24) : .secondary)
+                                                .foregroundColor(isUnread ? client.appAccentTheme.deepColor : .secondary)
                                         }
                                         Text("\(thread.latest.direction == "out" ? "You: " : "")\(thread.latest.body)")
                                             .font(isUnread ? .subheadline.weight(.medium) : .subheadline)
@@ -1801,16 +1799,25 @@ struct IosMessagesView: View {
                                             .lineLimit(2)
                                     }
                                 }
+                                .overlay(alignment: .leading) {
+                                    if isUnread {
+                                        Circle()
+                                            .fill(client.appAccentTheme.color)
+                                            .frame(width: 8, height: 8)
+                                            .offset(x: -11)
+                                    }
+                                }
                                 .padding(.vertical, 2)
                             }
-                            .listRowBackground(isUnread ? Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.09) : Color.clear)
+                            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                            .listRowBackground(isUnread ? client.appAccentTheme.color.opacity(0.09) : Color.clear)
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 Button {
                                     client.togglePinThread(address: thread.address)
                                 } label: {
                                     Label(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash.fill" : "pin.fill")
                                 }
-                                .tint(Color(red: 0.20, green: 0.78, blue: 0.35))
+                                .tint(client.appAccentTheme.color)
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                 Button {
@@ -1822,7 +1829,7 @@ struct IosMessagesView: View {
                                 } label: {
                                     Label(isUnread ? "Mark Read" : "Mark Unread", systemImage: isUnread ? "envelope.open.fill" : "envelope.badge.fill")
                                 }
-                                .tint(isUnread ? Color(red: 0.08, green: 0.50, blue: 0.24) : .blue)
+                                .tint(isUnread ? client.appAccentTheme.deepColor : .blue)
                             }
                             .contextMenu {
                                 Button {
@@ -1934,6 +1941,140 @@ struct IosMessagesView: View {
     }
 }
 
+private enum SmsDateFormatterHelper {
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "h:mm a"
+        return f
+    }()
+
+    private static let dayMonthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "d/MM"
+        return f
+    }()
+
+    private static let dayMonthYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "d/MM/yy"
+        return f
+    }()
+
+    private static let weekdayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEEE"
+        return f
+    }()
+
+    static func date(from timestamp: Int64) -> Date {
+        let seconds = abs(timestamp) > 10_000_000_000 ? Double(timestamp) / 1000.0 : Double(timestamp)
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    static func separatorTitle(for timestamp: Int64, now: Date = Date()) -> String {
+        let msgDate = date(from: timestamp)
+        let cal = Calendar.current
+        if cal.isDate(msgDate, inSameDayAs: now) {
+            return "Today"
+        }
+        if let yesterday = cal.date(byAdding: .day, value: -1, to: now),
+           cal.isDate(msgDate, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        if let weekAgo = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now)),
+           msgDate >= weekAgo {
+            return weekdayFormatter.string(from: msgDate)
+        }
+        if cal.component(.year, from: msgDate) == cal.component(.year, from: now) {
+            return dayMonthFormatter.string(from: msgDate)
+        }
+        return dayMonthYearFormatter.string(from: msgDate)
+    }
+
+    static func messageTimestamp(for timestamp: Int64, now: Date = Date()) -> String {
+        let msgDate = date(from: timestamp)
+        let cal = Calendar.current
+        let timeStr = timeFormatter.string(from: msgDate)
+        if cal.isDate(msgDate, inSameDayAs: now) {
+            return timeStr
+        }
+        if cal.component(.year, from: msgDate) == cal.component(.year, from: now) {
+            return "\(dayMonthFormatter.string(from: msgDate)) · \(timeStr)"
+        }
+        return "\(dayMonthYearFormatter.string(from: msgDate)) · \(timeStr)"
+    }
+}
+
+private enum SmsDateFormatterHelper {
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "h:mm a"
+        return f
+    }()
+
+    private static let dayMonthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "d/MM"
+        return f
+    }()
+
+    private static let dayMonthYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "d/MM/yy"
+        return f
+    }()
+
+    private static let weekdayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEEE"
+        return f
+    }()
+
+    static func date(from timestamp: Int64) -> Date {
+        let seconds = abs(timestamp) > 10_000_000_000 ? Double(timestamp) / 1000.0 : Double(timestamp)
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    static func separatorTitle(for timestamp: Int64, now: Date = Date()) -> String {
+        let msgDate = date(from: timestamp)
+        let cal = Calendar.current
+        if cal.isDate(msgDate, inSameDayAs: now) {
+            return "Today"
+        }
+        if let yesterday = cal.date(byAdding: .day, value: -1, to: now),
+           cal.isDate(msgDate, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        if let weekAgo = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now)),
+           msgDate >= weekAgo {
+            return weekdayFormatter.string(from: msgDate)
+        }
+        if cal.component(.year, from: msgDate) == cal.component(.year, from: now) {
+            return dayMonthFormatter.string(from: msgDate)
+        }
+        return dayMonthYearFormatter.string(from: msgDate)
+    }
+
+    static func messageTimestamp(for timestamp: Int64, now: Date = Date()) -> String {
+        let msgDate = date(from: timestamp)
+        let cal = Calendar.current
+        let timeStr = timeFormatter.string(from: msgDate)
+        if cal.isDate(msgDate, inSameDayAs: now) {
+            return timeStr
+        }
+        if cal.component(.year, from: msgDate) == cal.component(.year, from: now) {
+            return "\(dayMonthFormatter.string(from: msgDate)) · \(timeStr)"
+        }
+        return "\(dayMonthYearFormatter.string(from: msgDate)) · \(timeStr)"
+    }
+}
+
 struct IosSmsThreadView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var client: ActorClient
@@ -2005,11 +2146,11 @@ struct IosSmsThreadView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "pin.fill")
                                 .font(.caption.bold())
-                                .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                .foregroundColor(client.appAccentTheme.deepColor)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Pinned Message")
                                     .font(.caption2.bold())
-                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                    .foregroundColor(client.appAccentTheme.deepColor)
                                 Text(pinnedMsg.body.trimmingCharacters(in: .whitespacesAndNewlines))
                                     .font(.caption)
                                     .foregroundColor(.primary)
@@ -2034,7 +2175,7 @@ struct IosSmsThreadView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.10))
+                        .background(client.appAccentTheme.color.opacity(0.10))
                         Divider()
                     }
 
@@ -2064,13 +2205,29 @@ struct IosSmsThreadView: View {
                             }
                         }
 
-                        ForEach(threadMessages) { msg in
+                        ForEach(Array(threadMessages.enumerated()), id: \.element.id) { index, msg in
                             let isFailed = msg.status == "failed"
                             let isSending = msg.status == "sending"
                             let isDelivered = msg.status == "delivered"
                             let otpCode = msg.direction != "out" ? OtpExtractor.extractCode(from: msg.body, sender: msg.address) : nil
                             let isIncoming = msg.direction != "out"
                             let isMsgPinned = !isNewCompose && client.pinnedMessageId(for: activeAddress) == msg.id
+                            let msgDate = SmsDateFormatterHelper.date(from: msg.timestamp)
+                            let prevDate = index > 0 ? SmsDateFormatterHelper.date(from: threadMessages[index - 1].timestamp) : nil
+                            let showDayHeader = prevDate.map { !Calendar.current.isDate(msgDate, inSameDayAs: $0) } ?? true
+                            let timeLabel = SmsDateFormatterHelper.messageTimestamp(for: msg.timestamp)
+
+                            if showDayHeader {
+                                HStack {
+                                    Spacer(minLength: 0)
+                                    Text(SmsDateFormatterHelper.separatorTitle(for: msg.timestamp))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.secondary)
+                                        .padding(.vertical, 6)
+                                    Spacer(minLength: 0)
+                                }
+                            }
+
                             SwipeToReplySmsRow(
                                 enabled: true,
                                 onSwipeReply: {
@@ -2093,7 +2250,7 @@ struct IosSmsThreadView: View {
                                             .background(
                                                 isIncoming
                                                     ? Color(.secondarySystemBackground)
-                                                    : (isFailed ? Color.red : Color(red: 0.20, green: 0.78, blue: 0.35))
+                                                    : (isFailed ? Color.red : client.appAccentTheme.color)
                                             )
                                             .cornerRadius(18)
                                             .contextMenu {
@@ -2136,24 +2293,24 @@ struct IosSmsThreadView: View {
                                                     Text(copiedMsgId == msg.id ? "Copied \(code)" : "Copy Code: \(code)")
                                                         .font(.caption.monospacedDigit().weight(.semibold))
                                                 }
-                                                .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                .foregroundColor(client.appAccentTheme.deepColor)
                                                 .padding(.horizontal, 10)
                                                 .padding(.vertical, 5)
-                                                .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.14))
+                                                .background(client.appAccentTheme.color.opacity(0.14))
                                                 .cornerRadius(12)
                                             }
                                             .buttonStyle(.plain)
                                         }
 
-                                        HStack(spacing: 6) {
+                                        HStack(spacing: 5) {
                                             if isMsgPinned {
                                                 Image(systemName: "pin.fill")
                                                     .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                    .foregroundColor(client.appAccentTheme.deepColor)
                                             }
                                             if isFailed {
-                                                Text(msg.error ?? "Not Delivered")
-                                                    .font(.caption2)
+                                                Text("\(msg.error ?? "Not Delivered") · \(timeLabel)")
+                                                    .font(.caption2.monospacedDigit())
                                                     .foregroundColor(.red)
                                                 Button("Retry") {
                                                     client.retrySms(msg)
@@ -2164,9 +2321,9 @@ struct IosSmsThreadView: View {
                                                 let label = isIncoming
                                                     ? "Received"
                                                     : (isSending ? "Sending..." : (isDelivered ? "Delivered ✓✓" : "Sent ✓"))
-                                                Text("\(label) · SIM \(msg.simSlot + 1)")
-                                                    .font(.caption2)
-                                                    .foregroundColor(isDelivered ? Color(red: 0.08, green: 0.50, blue: 0.24) : .secondary)
+                                                Text("\(label) · \(timeLabel) · SIM \(msg.simSlot + 1)")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundColor(isDelivered ? client.appAccentTheme.deepColor : .secondary)
                                             }
                                         }
                                     }
@@ -2203,7 +2360,7 @@ struct IosSmsThreadView: View {
                     }
                 }
                 .onChange(of: threadMessages.count) { _ in
-                    if !isNewCompose {
+                    if !isNewCompose && client.activeThreadKey == ActorClient.threadMatchKey(activeAddress) {
                         client.markThreadRead(address: activeAddress)
                     }
                     if let last = threadMessages.last {
@@ -2562,6 +2719,55 @@ struct IosSettingsView: View {
                     }
                 }
 
+                Section(header: Text("Appearance"), footer: Text("System follows your iPhone Day/Night schedule automatically. Live calls stay dark for night comfort.")) {
+                    Picker("Theme Mode", selection: Binding(
+                        get: { client.appThemeMode },
+                        set: { client.setAppThemeMode($0) }
+                    )) {
+                        ForEach(AppThemeMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Accent Color")
+                                .font(.subheadline)
+                            Spacer()
+                            Text(client.appAccentTheme.label)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        HStack(spacing: 12) {
+                            ForEach(AppAccentTheme.allCases) { theme in
+                                let selected = client.appAccentTheme == theme
+                                Button {
+                                    CallHaptics.controlTap()
+                                    client.setAppAccentTheme(theme)
+                                } label: {
+                                    Circle()
+                                        .fill(theme.color)
+                                        .frame(width: 30, height: 30)
+                                        .overlay(
+                                            Image(systemName: "checkmark")
+                                                .font(.caption.bold())
+                                                .foregroundColor(.white)
+                                                .opacity(selected ? 1 : 0)
+                                        )
+                                        .overlay(
+                                            Circle()
+                                                .stroke(Color.primary.opacity(selected ? 0.55 : 0.12), lineWidth: selected ? 2.5 : 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(theme.label)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
                 Section(header: Text("Contacts"), footer: Text("Contacts sync once automatically when you first pair. Tap \"Update Contacts\" anytime to add new contacts from your Actual phone without overwriting saved ones.")) {
                     Button {
                         client.importFromActualPhone()
@@ -2593,6 +2799,10 @@ struct IosSettingsView: View {
                     Toggle("Reduce Echo", isOn: Binding(
                         get: { client.aecEnabled },
                         set: { client.toggleAec($0) }
+                    ))
+                    Toggle("Boosted Mic (Quiet Voice)", isOn: Binding(
+                        get: { client.micBoostEnabled },
+                        set: { client.toggleMicBoost($0) }
                     ))
                     Toggle("Button & Call Vibrations", isOn: Binding(
                         get: { client.callHapticsEnabled },
