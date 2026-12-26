@@ -562,14 +562,14 @@ final class ActorClient: ObservableObject {
         startDiscovery()
     }
 
-    static func isMicPermissionGranted() -> Bool {
+    nonisolated static func isMicPermissionGranted() -> Bool {
         if #available(iOS 17.0, *) {
             return AVAudioApplication.shared.recordPermission == .granted
         }
         return AVAudioSession.sharedInstance().recordPermission == .granted
     }
 
-    static func isMicPermissionDenied() -> Bool {
+    nonisolated static func isMicPermissionDenied() -> Bool {
         if #available(iOS 17.0, *) {
             return AVAudioApplication.shared.recordPermission == .denied
         }

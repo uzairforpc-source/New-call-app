@@ -29,17 +29,28 @@ runs:
     - name: Install XcodeGen
       shell: bash
       run: |
+        set -eo pipefail
         if ! command -v xcodegen >/dev/null 2>&1; then
-          for attempt in 1 2 3; do
-            echo "Installing xcodegen (attempt $attempt/3)..."
-            if HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              brew install xcodegen
-            fi
-            sleep 5
-          done
+          echo "Installing xcodegen from official release binary..."
+          rm -rf /tmp/xcodegen_dl && mkdir -p /tmp/xcodegen_dl
+          if curl -fsSL --retry 3 --retry-delay 2 -L "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen_dl/xcodegen.zip \
+            && unzip -q /tmp/xcodegen_dl/xcodegen.zip -d /tmp/xcodegen_dl \
+            && test -x /tmp/xcodegen_dl/xcodegen/bin/xcodegen; then
+            echo "/tmp/xcodegen_dl/xcodegen/bin" >> "$GITHUB_PATH"
+            export PATH="/tmp/xcodegen_dl/xcodegen/bin:$PATH"
+          else
+            echo "Direct download failed; falling back to Homebrew..."
+            for attempt in 1 2 3; do
+              echo "Installing xcodegen via Homebrew (attempt $attempt/3)..."
+              if HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                brew install xcodegen
+              fi
+              sleep 5
+            done
+          fi
         fi
         xcodegen --version
 
