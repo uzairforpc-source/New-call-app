@@ -189,18 +189,84 @@ object TrrnRootBridge {
             @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
         }
-        // Try TetheringManager / ConnectivityManager via system context
         val atClass = Class.forName("android.app.ActivityThread")
         val sysThread = atClass.getMethod("systemMain").invoke(null)
         val ctx = atClass.getMethod("getSystemContext").invoke(sysThread) as android.content.Context
+        val executor = java.util.concurrent.Executor { r -> r.run() }
 
-        // 1. ConnectivityManager.startTethering / stopTethering (works on Android 8-14)
+        if (enable) {
+            // Remove Android 11-15 SoftApConfiguration 5-minute auto-shutdown limit at the framework layer
+            runCatching {
+                val wm = ctx.getSystemService("wifi") ?: return@runCatching
+                val getCfg = wm.javaClass.methods.firstOrNull { it.name == "getSoftApConfiguration" && it.parameterTypes.isEmpty() } ?: return@runCatching
+                val curCfg = getCfg.invoke(wm) ?: return@runCatching
+                val builderCls = Class.forName("android.net.wifi.SoftApConfiguration\$Builder")
+                val builder = builderCls.getConstructor(curCfg.javaClass).newInstance(curCfg)
+                runCatching {
+                    builderCls.getMethod("setAutoShutdownEnabled", Boolean::class.javaPrimitiveType).invoke(builder, false)
+                }
+                runCatching {
+                    builderCls.getMethod("setShutdownTimeoutMillis", Long::class.javaPrimitiveType).invoke(builder, -1L)
+                }
+                val newCfg = builderCls.getMethod("build").invoke(builder)
+                val setCfg = wm.javaClass.methods.firstOrNull {
+                    it.name == "setSoftApConfiguration" && it.parameterTypes.size == 1
+                }
+                setCfg?.invoke(wm, newCfg)
+            }
+        }
+
+        // 1. Android 11-15 TetheringManager.startTethering(TetheringRequest, Executor, StartTetheringCallback)
+        val tmOk = runCatching {
+            val tm = ctx.getSystemService("tethering") ?: return@runCatching false
+            if (enable) {
+                val reqBuilderClass = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder")
+                val builder = reqBuilderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(0) // TETHERING_WIFI = 0
+                val req = reqBuilderClass.getMethod("build").invoke(builder)
+                val cbClass = Class.forName("android.net.TetheringManager\$StartTetheringCallback")
+                val cbProxy = java.lang.reflect.Proxy.newProxyInstance(
+                    cbClass.classLoader,
+                    arrayOf(cbClass)
+                ) { _, _, _ -> null }
+                val m = tm.javaClass.getMethod(
+                    "startTethering",
+                    req!!.javaClass,
+                    java.util.concurrent.Executor::class.java,
+                    cbClass
+                )
+                m.invoke(tm, req, executor, cbProxy)
+            } else {
+                val m = tm.javaClass.getMethod("stopTethering", Int::class.javaPrimitiveType)
+                m.invoke(tm, 0)
+            }
+            true
+        }.getOrDefault(false)
+        if (tmOk) {
+            println("OK:hotspot=$enable(tm)")
+            return true
+        }
+
+        // 2. ConnectivityManager.startTethering / stopTethering (works on Android 8-14)
         val cmOk = runCatching {
             val cm = ctx.getSystemService("connectivity") ?: return@runCatching false
             if (enable) {
                 val cbClass = Class.forName("android.net.ConnectivityManager\$OnStartTetheringCallback")
-                val m = cm.javaClass.getMethod("startTethering", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, cbClass)
-                m.invoke(cm, *arrayOf<Any?>(0, false, null))
+                val m = cm.javaClass.getMethod(
+                    "startTethering",
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                    cbClass
+                )
+                // Some OEMs reject null callbacks; try passing a minimal no-op instance or null fallback.
+                val passed = runCatching {
+                    val ctor = cbClass.getDeclaredConstructor()
+                    ctor.isAccessible = true
+                    m.invoke(cm, 0, false, ctor.newInstance())
+                    true
+                }.getOrDefault(false)
+                if (!passed) {
+                    m.invoke(cm, *arrayOf<Any?>(0, false, null))
+                }
             } else {
                 val m = cm.javaClass.getMethod("stopTethering", Int::class.javaPrimitiveType)
                 m.invoke(cm, 0)
@@ -212,7 +278,7 @@ object TrrnRootBridge {
             return true
         }
 
-        // 2. WifiManager.startSoftAp / stopSoftAp
+        // 3. WifiManager.startTetheredHotspot / stopSoftAp
         val wmOk = runCatching {
             val wm = ctx.getSystemService("wifi") ?: return@runCatching false
             if (enable) {
@@ -337,6 +403,9 @@ object TrrnRootBridge {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
         }
 
@@ -403,7 +472,7 @@ object TrrnRootBridge {
 
         try {
             while (running.get()) {
-                val idx = codec.dequeueOutputBuffer(bufInfo, 16_000L)
+                val idx = codec.dequeueOutputBuffer(bufInfo, 10_000L)
                 if (idx >= 0) {
                     val outBuf = codec.getOutputBuffer(idx)
                     if (outBuf != null && bufInfo.size > 0) {
@@ -466,14 +535,86 @@ object TrrnRootBridge {
         val injector = resolveInputInjector()
         val br = BufferedReader(InputStreamReader(System.`in`, Charsets.UTF_8))
         val charMap = runCatching { KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD) }.getOrNull()
+        var activeDownTime = 0L
+        var lastX = 0f
+        var lastY = 0f
+
+        fun emitMotion(downTime: Long, action: Int, x: Float, y: Float): Boolean {
+            injector ?: return false
+            return runCatching {
+                val now = SystemClock.uptimeMillis()
+                val clampedX = x.coerceIn(0f, screenW.toFloat())
+                val clampedY = y.coerceIn(0f, screenH.toFloat())
+                val ev = MotionEvent.obtain(downTime, now, action, clampedX, clampedY, 0).apply {
+                    source = InputDevice.SOURCE_TOUCHSCREEN
+                }
+                val ok = injector(ev)
+                ev.recycle()
+                ok
+            }.getOrDefault(false)
+        }
+
         try {
             while (running.get()) {
                 val line = br.readLine() ?: break
                 val parts = line.trim().split(' ')
                 when (parts.getOrNull(0)) {
                     "STOP" -> {
+                        if (activeDownTime > 0L) {
+                            emitMotion(activeDownTime, MotionEvent.ACTION_CANCEL, lastX, lastY)
+                            activeDownTime = 0L
+                        }
                         running.set(false)
                         break
+                    }
+                    "DOWN" -> {
+                        val x = parts.getOrNull(1)?.toFloatOrNull() ?: continue
+                        val y = parts.getOrNull(2)?.toFloatOrNull() ?: continue
+                        if (activeDownTime > 0L) {
+                            emitMotion(activeDownTime, MotionEvent.ACTION_CANCEL, lastX, lastY)
+                        }
+                        val dt = SystemClock.uptimeMillis()
+                        if (emitMotion(dt, MotionEvent.ACTION_DOWN, x, y)) {
+                            activeDownTime = dt
+                            lastX = x
+                            lastY = y
+                        } else {
+                            activeDownTime = 0L
+                        }
+                    }
+                    "MOVE" -> {
+                        val x = parts.getOrNull(1)?.toFloatOrNull() ?: continue
+                        val y = parts.getOrNull(2)?.toFloatOrNull() ?: continue
+                        if (activeDownTime <= 0L) {
+                            val dt = SystemClock.uptimeMillis()
+                            if (emitMotion(dt, MotionEvent.ACTION_DOWN, x, y)) {
+                                activeDownTime = dt
+                                lastX = x
+                                lastY = y
+                            }
+                        } else {
+                            lastX = x
+                            lastY = y
+                            emitMotion(activeDownTime, MotionEvent.ACTION_MOVE, x, y)
+                        }
+                    }
+                    "UP" -> {
+                        val x = parts.getOrNull(1)?.toFloatOrNull() ?: lastX
+                        val y = parts.getOrNull(2)?.toFloatOrNull() ?: lastY
+                        if (activeDownTime > 0L) {
+                            emitMotion(activeDownTime, MotionEvent.ACTION_UP, x, y)
+                            activeDownTime = 0L
+                        } else if (!injectTap(injector, x, y)) {
+                            execShell("input tap ${x.toInt()} ${y.toInt()}")
+                        }
+                    }
+                    "CANCEL" -> {
+                        val x = parts.getOrNull(1)?.toFloatOrNull() ?: lastX
+                        val y = parts.getOrNull(2)?.toFloatOrNull() ?: lastY
+                        if (activeDownTime > 0L) {
+                            emitMotion(activeDownTime, MotionEvent.ACTION_CANCEL, x, y)
+                            activeDownTime = 0L
+                        }
                     }
                     "TAP" -> {
                         val x = parts.getOrNull(1)?.toFloatOrNull() ?: continue
@@ -526,6 +667,10 @@ object TrrnRootBridge {
         } catch (_: Throwable) {
             // Stream closed
         } finally {
+            if (activeDownTime > 0L) {
+                emitMotion(activeDownTime, MotionEvent.ACTION_CANCEL, lastX, lastY)
+                activeDownTime = 0L
+            }
             running.set(false)
         }
     }

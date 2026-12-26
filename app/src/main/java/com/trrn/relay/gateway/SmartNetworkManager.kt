@@ -44,6 +44,8 @@ class SmartNetworkManager(
     @Volatile private var cachedHotspotCreds: Pair<String, String>? = null
     private val wakeSignal = AtomicBoolean(false)
     private val networkEpoch = AtomicInteger(0)
+    private val triedSsidsForCycle = LinkedHashSet<String>()
+    private var lastAltWifiAttemptMs = 0L
 
     fun onNetworkChanged() {
         networkEpoch.incrementAndGet()
@@ -52,11 +54,16 @@ class SmartNetworkManager(
         wakeSignal.set(true)
     }
 
-    /** Called immediately when the iPhone disconnects so Hotspot starts without waiting for a slow poll cycle. */
+    /** Called immediately when the iPhone disconnects so multi-Wi-Fi probe or Hotspot starts instantly. */
     fun onActorDisconnected() {
+        val now = System.currentTimeMillis()
         if (disconnectedSinceMs == 0L) {
-            disconnectedSinceMs = System.currentTimeMillis()
+            disconnectedSinceMs = now
         }
+        triedSsidsForCycle.clear()
+        lastAltWifiAttemptMs = 0L
+        // Reset switch cooldown on a fresh disconnect so recovery flips immediately.
+        lastHotspotSwitchMs = 0L
         wakeSignal.set(true)
     }
 
@@ -99,7 +106,7 @@ class SmartNetworkManager(
     fun start(scope: CoroutineScope) {
         if (monitorJob?.isActive == true) return
         monitorJob = scope.launch(Dispatchers.IO) {
-            delay(2_500L)
+            delay(800L)
             disableOsSoftApTimeout()
             val (initSsid, _) = getEffectiveHotspotCredentials(forceRefresh = true)
             val initialHotspot = ActualChecklistHelper.isHotspotActive()
@@ -124,9 +131,10 @@ class SmartNetworkManager(
                 val osHotspotNow = ActualChecklistHelper.isHotspotActive()
                 hotspotActive.set(osHotspotNow)
 
-                // Connected to iPhone — reset disconnect timer, remember Wi-Fi SSID
+                // Connected to iPhone — reset disconnect timer & tried Wi-Fi cycle, remember Wi-Fi SSID
                 if (isActorConnected()) {
                     disconnectedSinceMs = 0L
+                    if (triedSsidsForCycle.isNotEmpty()) triedSsidsForCycle.clear()
                     val ssid = readCurrentWifiSsid()
                     if (!ssid.isNullOrBlank()) {
                         lastObservedSsid = ssid
@@ -187,53 +195,66 @@ class SmartNetworkManager(
                     continue
                 }
 
-                // Hotspot is currently OFF while disconnected — try keeping Wi-Fi on briefly for quick LAN reconnect,
-                // then FORCE Hotspot ON and keep it ON until the iPhone connects.
+                // Hotspot is currently OFF while disconnected:
+                // 1) Give current Wi-Fi a quick probe window
+                // 2) Try any OTHER saved shared Wi-Fi networks in range (once each per disconnect cycle)
+                // 3) If still not found on any available shared Wi-Fi, turn Hotspot ON IMMEDIATELY — even if connected to a Wi-Fi!
                 val currentSsid = readCurrentWifiSsid()
                 if (currentSsid != lastObservedSsid) {
                     lastObservedSsid = currentSsid
                 }
 
-                if (currentSsid.isNullOrBlank() && wifiManager?.isWifiEnabled != true) {
-                    ensureWifiEnabledViaRoot()
-                    sleepInterruptibly(2_000L)
+                // Never disturb Wi-Fi/Hotspot mid-call
+                if (isInActiveCall()) {
+                    sleepInterruptibly(3_000L)
+                    continue
                 }
 
-                if (currentSsid.isNullOrBlank() && savedSsids.isNotEmpty() && now - lastWifiRetryMs > 10_000L) {
-                    val visible = findVisibleSharedWifi(savedSsids)
-                    lastWifiRetryMs = now
-                    if (visible != null) {
-                        onLog("Found saved Wi-Fi '$visible' — connecting...")
-                        forceConnectWifiViaRoot(visible)
-                        sleepInterruptibly(4_000L)
-                    }
+                if (!currentSsid.isNullOrBlank()) {
+                    triedSsidsForCycle.add(currentSsid.lowercase())
                 }
 
                 val disconnectedForMs = now - disconnectedSinceMs
-                val afterWifiCheck = readCurrentWifiSsid()
-                val waitThresholdMs = if (afterWifiCheck.isNullOrBlank()) {
+                val waitThresholdMs = if (currentSsid.isNullOrBlank()) {
                     NO_WIFI_HOTSPOT_DELAY_MS
                 } else {
                     ON_WIFI_HOTSPOT_DELAY_MS
                 }
 
+                // Let current Wi-Fi try reconnecting briefly before cycling networks or enabling Hotspot
                 if (disconnectedForMs < waitThresholdMs) {
-                    val remain = ((waitThresholdMs - disconnectedForMs) / 1000L).coerceAtLeast(1L)
-                    val prefix = if (afterWifiCheck.isNullOrBlank()) "No Wi-Fi" else "On Wi-Fi ($afterWifiCheck)"
-                    updateStatus("$prefix — turning Hotspot ON in ${remain}s")
-                    sleepInterruptibly(2_000L)
+                    sleepInterruptibly(500L)
                     continue
                 }
 
-                // Never disturb Wi-Fi/Hotspot mid-call
-                if (isInActiveCall()) {
-                    sleepInterruptibly(4_000L)
+                // Check if another saved shared Wi-Fi is visible and hasn't been tried in this disconnect cycle
+                if (savedSsids.size > 1 && now - lastAltWifiAttemptMs > ALT_WIFI_PROBE_MS) {
+                    val untried = savedSsids.filter { it.lowercase() !in triedSsidsForCycle }
+                    if (untried.isNotEmpty()) {
+                        val altWifi = findVisibleSharedWifi(untried)
+                        if (altWifi != null) {
+                            triedSsidsForCycle.add(altWifi.lowercase())
+                            lastAltWifiAttemptMs = now
+                            onLog("iPhone not found on ${currentSsid ?: "current Wi-Fi"} — trying other saved Wi-Fi '$altWifi'...")
+                            updateStatus("Trying saved Wi-Fi ($altWifi)...")
+                            ensureWifiEnabledViaRoot()
+                            forceConnectWifiViaRoot(altWifi)
+                            sleepInterruptibly(ALT_WIFI_PROBE_MS)
+                            continue
+                        } else {
+                            // No other saved shared Wi-Fi visible right now — don't waste time, open Hotspot immediately
+                            untried.forEach { triedSsidsForCycle.add(it.lowercase()) }
+                        }
+                    }
+                } else if (savedSsids.size > 1 && lastAltWifiAttemptMs > 0L && now - lastAltWifiAttemptMs <= ALT_WIFI_PROBE_MS) {
+                    sleepInterruptibly(500L)
                     continue
                 }
 
-                if (now - lastHotspotSwitchMs > 8_000L && !isActorConnected()) {
+                if (now - lastHotspotSwitchMs > HOTSPOT_RETRY_COOLDOWN_MS && !isActorConnected()) {
                     val (hsSsid, hsPass) = getEffectiveHotspotCredentials()
-                    onLog("Disconnected — turning Hotspot ON ($hsSsid) and keeping it ON...")
+                    val reasonNote = if (!currentSsid.isNullOrBlank()) "iPhone not found on $currentSsid" else "No shared Wi-Fi"
+                    onLog("$reasonNote — turning Hotspot ON ($hsSsid) immediately (no 5-min timeout)...")
                     updateStatus("Starting Hotspot ($hsSsid)...")
                     val ok = enableHotspotViaRoot(
                         ssid = hsSsid,
@@ -244,13 +265,13 @@ class SmartNetworkManager(
                     lastHotspotSwitchMs = finishedAt
                     if (ok) {
                         hotspotActive.set(true)
-                        updateStatus("Hotspot ON ($hsSsid) — waiting for iPhone")
+                        updateStatus("Hotspot ON ($hsSsid) — always on until same Wi-Fi")
                     } else {
                         updateStatus("Retrying Hotspot ON ($hsSsid)...")
                     }
                 }
 
-                sleepInterruptibly(5_000L)
+                sleepInterruptibly(2_000L)
             }
         }
     }
@@ -274,7 +295,20 @@ class SmartNetworkManager(
         runSu(
             "settings put global soft_ap_timeout_enabled 0 2>/dev/null || true; " +
                 "settings put secure soft_ap_timeout_enabled 0 2>/dev/null || true; " +
-                "settings put system soft_ap_timeout_enabled 0 2>/dev/null || true"
+                "settings put system soft_ap_timeout_enabled 0 2>/dev/null || true; " +
+                "settings put global wifi_ap_timeout_setting 0 2>/dev/null || true; " +
+                "settings put secure wifi_ap_timeout_setting 0 2>/dev/null || true; " +
+                "settings put global wifi_hotspot_auto_turn_off 0 2>/dev/null || true; " +
+                "settings put secure wifi_hotspot_auto_turn_off 0 2>/dev/null || true; " +
+                "settings put global softap_auto_shutdown 0 2>/dev/null || true; " +
+                "settings put secure softap_auto_shutdown 0 2>/dev/null || true; " +
+                "settings put global tether_auto_shutdown 0 2>/dev/null || true; " +
+                "settings put global wifi_softap_timeout 0 2>/dev/null || true; " +
+                "for f in /data/misc/apexdata/com.android.wifi/WifiConfigStoreSoftAp.xml /data/misc/wifi/WifiConfigStoreSoftAp.xml; do " +
+                "  if [ -f \"\$f\" ]; then " +
+                "    sed -i 's/name=\"AutoShutdownEnabled\" value=\"true\"/name=\"AutoShutdownEnabled\" value=\"false\"/g' \"\$f\" 2>/dev/null || true; " +
+                "  fi; " +
+                "done"
         )
         softApTimeoutDisabled = true
     }
@@ -467,9 +501,14 @@ class SmartNetworkManager(
 
     private fun verifyHotspotUp(startOutput: String): Boolean {
         if (ActualChecklistHelper.isHotspotActive()) return true
-        val status = runSu("cmd wifi status 2>/dev/null; ip addr show 2>/dev/null | grep -E 'ap0|wlan1|swlan0|softap'")
-        return status.contains("ap0") || status.contains("wlan1") || status.contains("swlan0") ||
-            status.contains("softap", ignoreCase = true) ||
+        val status = runSu(
+            "ip addr show 2>/dev/null | grep -E 'ap[0-9]|wlan1|swlan[0-9]|softap'; " +
+                "dumpsys tethering 2>/dev/null | grep -m 3 -E 'Active|tethered|ap0|wlan1|swlan0' || true; " +
+                "dumpsys wifi 2>/dev/null | grep -m 2 -E 'mSoftApState|curState=Started' || true"
+        )
+        return Regex("""\b(ap\d+|wlan1|swlan\d+|softap)\b""", RegexOption.IGNORE_CASE).containsMatchIn(status) ||
+            status.contains("curState=Started", ignoreCase = true) ||
+            status.contains("TETHERING_STATE_TETHERED", ignoreCase = true) ||
             startOutput.contains("started", ignoreCase = true) ||
             startOutput.contains("success", ignoreCase = true)
     }
@@ -490,7 +529,9 @@ class SmartNetworkManager(
     }
 
     companion object {
-        private const val NO_WIFI_HOTSPOT_DELAY_MS = 5_000L
-        private const val ON_WIFI_HOTSPOT_DELAY_MS = 12_000L
+        private const val NO_WIFI_HOTSPOT_DELAY_MS = 0L
+        private const val ON_WIFI_HOTSPOT_DELAY_MS = 2_000L
+        private const val ALT_WIFI_PROBE_MS = 5_500L
+        private const val HOTSPOT_RETRY_COOLDOWN_MS = 3_500L
     }
 }

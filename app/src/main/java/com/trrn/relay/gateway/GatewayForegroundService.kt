@@ -278,7 +278,7 @@ class GatewayForegroundService : Service() {
                     serviceScope,
                     muteHardware = true,
                     keepUplinkUnmuted = true,
-                    muteAndroidMic = prefs.isMuteAndroidMicDuringRelay()
+                    muteAndroidMic = true
                 )
                 val label = if (route == 8) "SPEAKER" else "EARPIECE"
                 appendLog("Re-locked audio silence after ROM switched route to $label.")
@@ -553,6 +553,7 @@ class GatewayForegroundService : Service() {
         clientRoles.clear()
         clientLastSeenMs.clear()
         restoreNormalAudioMode()
+        setAndroidMicMutedForConnection(false)
         TelecomStateRegistry.isActorConnected = false
         syncDefaultDialerImmediate("pairing reset")
         val (newToken, newCode) = prefs.resetGatewayBinding()
@@ -996,6 +997,7 @@ class GatewayForegroundService : Service() {
         audioBridge.stopBridge()
         udpTxQueue.clear()
         restoreNormalAudioMode()
+        setAndroidMicMutedForConnection(false)
 
         if (isCallStateLive(liveCall)) {
             if (androidLocalCallOnly) {
@@ -1128,14 +1130,27 @@ class GatewayForegroundService : Service() {
         }
     }
 
+    private fun setAndroidMicMutedForConnection(muted: Boolean) {
+        runCatching {
+            val am = getSystemService(AudioManager::class.java) ?: return
+            if (am.isMicrophoneMute != muted) {
+                am.isMicrophoneMute = muted
+            }
+        }
+    }
+
     private fun engageSilentRelayAudioMode(silenceIncomingRing: Boolean = false) {
+        val muteAndroid = TelecomStateRegistry.isActorConnected || prefs.isMuteAndroidMicDuringRelay()
+        if (muteAndroid) {
+            setAndroidMicMutedForConnection(true)
+        }
         virtualAudioRouter.engageSilence(
             scope = serviceScope,
             muteHardware = prefs.isMuteActualHardwareDuringCall(),
             enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
             silenceIncomingRing = silenceIncomingRing,
             keepUplinkUnmuted = true,
-            muteAndroidMic = prefs.isMuteAndroidMicDuringRelay(),
+            muteAndroidMic = muteAndroid,
             uplinkUsesVoiceStream = audioBridge.isUplinkUsingVoiceStream()
         )
         _state.value = _state.value.copy(
@@ -1146,6 +1161,8 @@ class GatewayForegroundService : Service() {
 
     private fun restoreNormalAudioMode() {
         virtualAudioRouter.restore(serviceScope)
+        // While iPhone remains paired, keep Android's physical mic muted automatically.
+        setAndroidMicMutedForConnection(TelecomStateRegistry.isActorConnected)
         _state.value = _state.value.copy(
             virtualHeadphoneActive = false,
             audioRouteNote = virtualAudioRouter.lastRouteNote
@@ -1291,7 +1308,7 @@ class GatewayForegroundService : Service() {
                         muteHardware = prefs.isMuteActualHardwareDuringCall(),
                         enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
                         keepUplinkUnmuted = true,
-                        muteAndroidMic = prefs.isMuteAndroidMicDuringRelay(),
+                        muteAndroidMic = TelecomStateRegistry.isActorConnected || prefs.isMuteAndroidMicDuringRelay(),
                         uplinkUsesVoiceStream = audioBridge.isUplinkUsingVoiceStream()
                     )
                     _state.value = _state.value.copy(
@@ -1321,7 +1338,7 @@ class GatewayForegroundService : Service() {
                         muteHardware = prefs.isMuteActualHardwareDuringCall(),
                         enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
                         keepUplinkUnmuted = true,
-                        muteAndroidMic = prefs.isMuteAndroidMicDuringRelay(),
+                        muteAndroidMic = TelecomStateRegistry.isActorConnected || prefs.isMuteAndroidMicDuringRelay(),
                         uplinkUsesVoiceStream = audioBridge.isUplinkUsingVoiceStream()
                     )
                     _state.value = _state.value.copy(
@@ -1855,6 +1872,7 @@ class GatewayForegroundService : Service() {
         volumeKeyReceiver = null
         TelecomStateRegistry.onEarlyCallAudioGuard = null
         TelecomStateRegistry.isActorConnected = false
+        setAndroidMicMutedForConnection(false)
         androidLocalCallOnly = false
         ussdTimeoutJob?.cancel()
         InteractiveUssdBridge.cancelSession()
@@ -2023,10 +2041,12 @@ class GatewayForegroundService : Service() {
                                 // Call was already ringing or active on Android before iPhone connected — never pass it to iPhone.
                                 androidLocalCallOnly = true
                                 TelecomStateRegistry.isActorConnected = true
+                                setAndroidMicMutedForConnection(true)
                                 appendLog("iPhone connected during an active Android call — keeping that call on Android only until ended.")
                             } else {
                                 androidLocalCallOnly = false
                                 TelecomStateRegistry.isActorConnected = true
+                                setAndroidMicMutedForConnection(true)
                                 syncDefaultDialerImmediate("AUTH", refreshAfter = replacedSockets.isEmpty())
                             }
                         }

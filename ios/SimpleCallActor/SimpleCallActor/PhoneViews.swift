@@ -1208,15 +1208,32 @@ struct IosInCallScreen: View {
                         .foregroundColor(.white.opacity(0.82))
 
                     if let audioNote = client.audioStatusNote, !audioNote.isEmpty {
-                        Text(audioNote)
-                            .font(.caption.weight(.medium))
-                            .foregroundColor(.white.opacity(0.78))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
-                            .padding(.top, 4)
+                        VStack(spacing: 8) {
+                            Text(audioNote)
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(.white.opacity(0.78))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                            if client.micPermissionDenied {
+                                Button {
+                                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                                        UIApplication.shared.open(url)
+                                    }
+                                } label: {
+                                    Label("Open Settings", systemImage: "gear")
+                                        .font(.caption.bold())
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(Color(red: 0.20, green: 0.78, blue: 0.35), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.top, 4)
                     }
                 }
                 .padding(.top, 58)
@@ -1738,10 +1755,15 @@ struct IosMessagesView: View {
                         ForEach(filteredThreads) { thread in
                             let hasLatestOtp = thread.latest.direction != "out" && OtpExtractor.extractCode(from: thread.latest.body, sender: thread.latest.address) != nil
                             let isPinned = client.isThreadPinned(address: thread.address)
+                            let isUnread = client.isThreadUnread(address: thread.address)
                             NavigationLink(value: thread.address) {
                                 HStack(alignment: .top, spacing: 10) {
                                     Circle()
-                                        .fill(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
+                                        .fill(isUnread ? Color(red: 0.20, green: 0.78, blue: 0.35) : Color.clear)
+                                        .frame(width: 9, height: 9)
+                                        .padding(.top, 16)
+                                    Circle()
+                                        .fill(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(isUnread ? 0.28 : 0.18))
                                         .frame(width: 40, height: 40)
                                         .overlay(
                                             Image(systemName: hasLatestOtp ? "key.fill" : (thread.latest.direction == "out" ? "arrow.up.right" : "arrow.down.left"))
@@ -1751,7 +1773,8 @@ struct IosMessagesView: View {
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack(spacing: 5) {
                                             Text(client.contactName(for: thread.address) ?? thread.address)
-                                                .font(.headline)
+                                                .font(isUnread ? .headline.weight(.bold) : .headline)
+                                                .foregroundColor(.primary)
                                                 .lineLimit(1)
                                             if isPinned {
                                                 Image(systemName: "pin.fill")
@@ -1770,16 +1793,17 @@ struct IosMessagesView: View {
                                             Spacer()
                                             Text("SIM \(thread.latest.simSlot + 1)")
                                                 .font(.caption2)
-                                                .foregroundColor(.secondary)
+                                                .foregroundColor(isUnread ? Color(red: 0.08, green: 0.50, blue: 0.24) : .secondary)
                                         }
                                         Text("\(thread.latest.direction == "out" ? "You: " : "")\(thread.latest.body)")
-                                            .font(.subheadline)
-                                            .foregroundColor(.secondary)
+                                            .font(isUnread ? .subheadline.weight(.medium) : .subheadline)
+                                            .foregroundColor(isUnread ? .primary : .secondary)
                                             .lineLimit(2)
                                     }
                                 }
                                 .padding(.vertical, 2)
                             }
+                            .listRowBackground(isUnread ? Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.09) : Color.clear)
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 Button {
                                     client.togglePinThread(address: thread.address)
@@ -1788,7 +1812,28 @@ struct IosMessagesView: View {
                                 }
                                 .tint(Color(red: 0.20, green: 0.78, blue: 0.35))
                             }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button {
+                                    if isUnread {
+                                        client.markThreadRead(address: thread.address)
+                                    } else {
+                                        client.markThreadUnread(address: thread.address)
+                                    }
+                                } label: {
+                                    Label(isUnread ? "Mark Read" : "Mark Unread", systemImage: isUnread ? "envelope.open.fill" : "envelope.badge.fill")
+                                }
+                                .tint(isUnread ? Color(red: 0.08, green: 0.50, blue: 0.24) : .blue)
+                            }
                             .contextMenu {
+                                Button {
+                                    if isUnread {
+                                        client.markThreadRead(address: thread.address)
+                                    } else {
+                                        client.markThreadUnread(address: thread.address)
+                                    }
+                                } label: {
+                                    Label(isUnread ? "Mark as Read" : "Mark as Unread", systemImage: isUnread ? "envelope.open" : "envelope.badge")
+                                }
                                 Button {
                                     client.togglePinThread(address: thread.address)
                                 } label: {
@@ -1830,7 +1875,6 @@ struct IosMessagesView: View {
                 IosSmsThreadView(client: client, address: address)
             }
             .onAppear {
-                client.markMessagesRead()
                 client.syncMessages()
                 applyPendingNavigation()
                 isInThread = !navPath.isEmpty
@@ -1954,7 +1998,47 @@ struct IosSmsThreadView: View {
             }
 
             ScrollViewReader { proxy in
-                ScrollView {
+                VStack(spacing: 0) {
+                    if !isNewCompose,
+                       let pinnedId = client.pinnedMessageId(for: activeAddress),
+                       let pinnedMsg = threadMessages.first(where: { $0.id == pinnedId }) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "pin.fill")
+                                .font(.caption.bold())
+                                .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Pinned Message")
+                                    .font(.caption2.bold())
+                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                Text(pinnedMsg.body.trimmingCharacters(in: .whitespacesAndNewlines))
+                                    .font(.caption)
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    proxy.scrollTo(pinnedId, anchor: .center)
+                                }
+                            }
+                            Button {
+                                client.togglePinMessage(id: pinnedId, address: activeAddress)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                    .padding(6)
+                            }
+                            .accessibilityLabel("Unpin message")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.10))
+                        Divider()
+                    }
+
+                    ScrollView {
                     LazyVStack(spacing: 8) {
                         if isNewCompose && !recipientSuggestions.isEmpty && recipientInput.trimmingCharacters(in: .whitespaces).count < 11 {
                             ForEach(recipientSuggestions) { entry in
@@ -1986,6 +2070,7 @@ struct IosSmsThreadView: View {
                             let isDelivered = msg.status == "delivered"
                             let otpCode = msg.direction != "out" ? OtpExtractor.extractCode(from: msg.body, sender: msg.address) : nil
                             let isIncoming = msg.direction != "out"
+                            let isMsgPinned = !isNewCompose && client.pinnedMessageId(for: activeAddress) == msg.id
                             SwipeToReplySmsRow(
                                 enabled: true,
                                 onSwipeReply: {
@@ -2023,6 +2108,13 @@ struct IosSmsThreadView: View {
                                                 } label: {
                                                     Label("Reply", systemImage: "arrowshape.turn.up.left")
                                                 }
+                                                if !isNewCompose {
+                                                    Button {
+                                                        client.togglePinMessage(id: msg.id, address: activeAddress)
+                                                    } label: {
+                                                        Label(isMsgPinned ? "Unpin Message" : "Pin Message", systemImage: isMsgPinned ? "pin.slash" : "pin")
+                                                    }
+                                                }
                                                 Button(role: .destructive) {
                                                     client.deleteSms(msg)
                                                 } label: {
@@ -2054,6 +2146,11 @@ struct IosSmsThreadView: View {
                                         }
 
                                         HStack(spacing: 6) {
+                                            if isMsgPinned {
+                                                Image(systemName: "pin.fill")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                            }
                                             if isFailed {
                                                 Text(msg.error ?? "Not Delivered")
                                                     .font(.caption2)
@@ -2106,6 +2203,9 @@ struct IosSmsThreadView: View {
                     }
                 }
                 .onChange(of: threadMessages.count) { _ in
+                    if !isNewCompose {
+                        client.markThreadRead(address: activeAddress)
+                    }
                     if let last = threadMessages.last {
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo(last.id, anchor: .bottom)
@@ -2125,6 +2225,7 @@ struct IosSmsThreadView: View {
                     if focused && showEmojiTray {
                         showEmojiTray = false
                     }
+                }
                 }
             }
 

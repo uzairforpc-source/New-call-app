@@ -55,13 +55,24 @@ struct SelectAndroidToggleIntent: WidgetConfigurationIntent {
 
 @available(iOS 16.0, *)
 private func dispatchWidgetControlAction(action: String, value: String?) {
-    if !SharedControlCommandBridge.shared.executeImmediatelyIfPossible(action: action, value: value) {
-        SharedWidgetStore.enqueueControlCommand(action: action, value: value)
-    } else {
+    // Always apply optimistic state immediately and keep command queued if the main app handler is unavailable
+    if SharedControlCommandBridge.shared.executeImmediatelyIfPossible(action: action, value: value) {
         var snap = SharedWidgetStore.loadControlState()
         snap.applyOptimistic(action: action, value: value)
         SharedWidgetStore.saveControlState(snap, reloadWidgets: true)
+    } else {
+        // enqueueControlCommand applies optimistic state, persists the command for replay on reconnect, reloads widgets/CC, and posts Darwin signal
+        SharedWidgetStore.enqueueControlCommand(action: action, value: value)
     }
+    #if canImport(WidgetKit)
+    WidgetCenter.shared.reloadTimelines(ofKind: "AndroidAllControlsWidget")
+    WidgetCenter.shared.reloadTimelines(ofKind: "AndroidSingleControlWidget")
+    #if compiler(>=6.0)
+    if #available(iOS 18.0, iOSApplicationExtension 18.0, *) {
+        ControlCenter.shared.reloadControls(ofKind: "AndroidMobileDataControlWidget")
+    }
+    #endif
+    #endif
     #if canImport(ActivityKit)
     if #available(iOS 16.2, *) {
         let snap = SharedWidgetStore.loadControlState()

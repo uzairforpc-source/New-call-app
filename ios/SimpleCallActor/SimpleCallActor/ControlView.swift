@@ -681,8 +681,9 @@ struct IosScreenMirrorSheet: View {
     @ObservedObject var client: ActorClient
     @Binding var isPresented: Bool
 
-    @State private var dragStartNorm: CGPoint? = nil
-    @State private var dragStartTime: Date? = nil
+    @State private var isLiveTouchDown: Bool = false
+    @State private var lastSentNorm: CGPoint = .zero
+    @State private var lastMoveSentAt: CFAbsoluteTime = 0
     @State private var touchIndicator: CGPoint? = nil
     @State private var indicatorHideTask: Task<Void, Never>? = nil
     @State private var bottomDismissDragY: CGFloat = 0
@@ -742,42 +743,37 @@ struct IosScreenMirrorSheet: View {
                                         x: max(0, min(1, value.location.x / max(1, fit.width))),
                                         y: max(0, min(1, value.location.y / max(1, fit.height)))
                                     )
-                                    if dragStartNorm == nil {
-                                        dragStartNorm = norm
-                                        dragStartTime = Date()
+                                    let now = CFAbsoluteTimeGetCurrent()
+                                    if !isLiveTouchDown {
+                                        isLiveTouchDown = true
+                                        lastSentNorm = norm
+                                        lastMoveSentAt = now
+                                        touchIndicator = norm
+                                        CallHaptics.controlTap()
+                                        client.sendLiveTouch(phase: "down", point: norm)
+                                    } else {
+                                        touchIndicator = norm
+                                        let dx = norm.x - lastSentNorm.x
+                                        let dy = norm.y - lastSentNorm.y
+                                        let dist = hypot(dx, dy)
+                                        // Stream up to ~120 Hz on drags, or immediately on fast flicks, skipping sub-pixel jitter
+                                        if dist >= 0.015 || ((now - lastMoveSentAt) >= 0.008 && dist >= 0.002) {
+                                            lastSentNorm = norm
+                                            lastMoveSentAt = now
+                                            client.sendLiveTouch(phase: "move", point: norm)
+                                        }
                                     }
-                                    touchIndicator = norm
                                 }
                                 .onEnded { value in
-                                    let startNorm = dragStartNorm ?? CGPoint(
-                                        x: max(0, min(1, value.startLocation.x / max(1, fit.width))),
-                                        y: max(0, min(1, value.startLocation.y / max(1, fit.height)))
-                                    )
                                     let endNorm = CGPoint(
                                         x: max(0, min(1, value.location.x / max(1, fit.width))),
                                         y: max(0, min(1, value.location.y / max(1, fit.height)))
                                     )
-                                    let dx = value.location.x - value.startLocation.x
-                                    let dy = value.location.y - value.startLocation.y
-                                    let dist = hypot(dx, dy)
-                                    let elapsedMs = Int((Date().timeIntervalSince(dragStartTime ?? Date())) * 1000.0)
-
-                                    dragStartNorm = nil
-                                    dragStartTime = nil
+                                    isLiveTouchDown = false
+                                    lastSentNorm = endNorm
                                     touchIndicator = endNorm
                                     scheduleIndicatorHide()
-
-                                    CallHaptics.controlTap()
-                                    if dist < 12 {
-                                        if elapsedMs >= 420 {
-                                            client.sendScreenTouch(action: "long_press", start: endNorm, durationMs: min(1200, elapsedMs))
-                                        } else {
-                                            client.sendScreenTouch(action: "tap", start: endNorm)
-                                        }
-                                    } else {
-                                        let swipeDur = max(60, min(850, elapsedMs))
-                                        client.sendScreenTouch(action: "swipe", start: startNorm, end: endNorm, durationMs: swipeDur)
-                                    }
+                                    client.sendLiveTouch(phase: "up", point: endNorm)
                                 }
                         )
                     } else {
@@ -864,6 +860,10 @@ struct IosScreenMirrorSheet: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             indicatorHideTask?.cancel()
+            if isLiveTouchDown {
+                isLiveTouchDown = false
+                client.sendLiveTouch(phase: "cancel", point: lastSentNorm)
+            }
             client.stopScreenMirror()
         }
     }

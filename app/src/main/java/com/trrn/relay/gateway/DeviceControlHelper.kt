@@ -473,16 +473,29 @@ object DeviceControlHelper {
     private fun toggleHotspot(context: Context, enable: Boolean): Boolean {
         if (enable) {
             // 1. Canonical Android 11-15 tethering shell command (preserves user SSID/password + NAT)
-            if (runRoot("settings put global soft_ap_timeout_enabled 0 2>/dev/null || true; cmd connectivity start-tethering wifi 2>/dev/null")) {
-                Thread.sleep(600L)
+            val tetherCmd =
+                "settings put global soft_ap_timeout_enabled 0 2>/dev/null || true; " +
+                    "settings put secure soft_ap_timeout_enabled 0 2>/dev/null || true; " +
+                    "cmd connectivity start-tethering wifi 2>/dev/null"
+            if (runRoot(tetherCmd)) {
+                Thread.sleep(700L)
                 if (ActualChecklistHelper.isHotspotActive()) return true
             }
-            // 2. Privileged UID 0 app_process bridge
+            // 2. Privileged UID 0 app_process bridge (TetheringManager + ConnectivityManager callback)
             if (TrrnRootBridgeClient.setHotspot(context, true)) {
-                return true
+                Thread.sleep(700L)
+                if (ActualChecklistHelper.isHotspotActive()) return true
             }
-            // 3. SoftAP fallback
-            val out = runRootOutput("cmd wifi start-softap 'SimpleCall-Hotspot' open 2>/dev/null || true")
+            // 3. SoftAP fallback using saved SSID/password
+            val prefs = com.trrn.relay.data.AppPreferences(context)
+            val savedSsid = prefs.getHotspotSsid().ifBlank { "SimpleCall-Hotspot" }.replace("'", "'\"'\"'")
+            val savedPass = prefs.getHotspotPassword().replace("'", "'\"'\"'")
+            val softApCmd = if (prefs.getHotspotPassword().length >= 8) {
+                "cmd wifi start-softap '$savedSsid' wpa2 '$savedPass' 2>/dev/null || true"
+            } else {
+                "cmd wifi start-softap '$savedSsid' open 2>/dev/null || true"
+            }
+            val out = runRootOutput(softApCmd)
             return out.contains("started", ignoreCase = true) || out.contains("success", ignoreCase = true) || ActualChecklistHelper.isHotspotActive()
         } else {
             val ok = runRoot("cmd connectivity stop-tethering wifi 2>/dev/null; cmd wifi stop-softap 2>/dev/null")

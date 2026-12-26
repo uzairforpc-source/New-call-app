@@ -35,7 +35,7 @@ class OpusCodec(
         return runCatching {
             OpusEncoder(sampleRateHz, channels, OpusApplication.OPUS_APPLICATION_VOIP).apply {
                 setBitrate(bitrateBps)
-                setComplexity(5)
+                setComplexity(3)
                 setSignalType(OpusSignal.OPUS_SIGNAL_VOICE)
                 setUseInbandFEC(true)
                 setPacketLossPercent(5)
@@ -139,7 +139,7 @@ class OpusCodec(
     }
 
     companion object {
-        const val DEFAULT_BITRATE_BPS = 14_000
+        const val DEFAULT_BITRATE_BPS = 16_000
         private const val MAX_PACKET_BYTES = 1275
         private const val MAX_DECODE_SAMPLES = 960 // up to 60 ms at 16 kHz
     }

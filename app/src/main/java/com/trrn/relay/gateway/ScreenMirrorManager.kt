@@ -72,14 +72,16 @@ class ScreenMirrorManager(
         val out: BufferedOutputStream
     ) {
         val lock = Any()
+        private val header = ByteArray(4)
         fun sendLengthPrefixed(packet: ByteArray): Boolean {
             return synchronized(lock) {
                 try {
                     val len = packet.size
-                    out.write((len ushr 24) and 0xFF)
-                    out.write((len ushr 16) and 0xFF)
-                    out.write((len ushr 8) and 0xFF)
-                    out.write(len and 0xFF)
+                    header[0] = ((len ushr 24) and 0xFF).toByte()
+                    header[1] = ((len ushr 16) and 0xFF).toByte()
+                    header[2] = ((len ushr 8) and 0xFF).toByte()
+                    header[3] = (len and 0xFF).toByte()
+                    out.write(header, 0, 4)
                     out.write(packet)
                     out.flush()
                     true
@@ -260,12 +262,15 @@ class ScreenMirrorManager(
                     while (!srv.isClosed) {
                         val sock = srv.accept()
                         sock.tcpNoDelay = true
+                        runCatching { sock.trafficClass = 0x10 } // IPTOS_LOWDELAY
                         sock.sendBufferSize = 256 * 1024
+                        sock.receiveBufferSize = 64 * 1024
                         sock.soTimeout = 10_000
                         Thread({
                             handleTcpClientHandshake(sock)
                         }, "SimpleCall-MirrorClient").apply {
                             isDaemon = true
+                            priority = Thread.MAX_PRIORITY
                             start()
                         }
                     }
@@ -302,14 +307,16 @@ class ScreenMirrorManager(
                 }
             }
 
-            // Keep reading optional ultra-fast reverse control commands right off the mirror TCP socket!
+            // Keep reading ultra-fast reverse control commands right off the mirror TCP socket!
             while (!sock.isClosed && running.get()) {
                 val line = reader.readLine() ?: break
                 handleFastTcpCommand(line.trim())
             }
+            sendBridgeInputInline("CANCEL 0 0")
             tcpClients.remove(client)
             client.closeQuietly()
         } catch (_: Throwable) {
+            sendBridgeInputInline("CANCEL 0 0")
             runCatching { sock.close() }
         }
     }
@@ -318,6 +325,26 @@ class ScreenMirrorManager(
         if (line.isEmpty()) return
         val parts = line.split(' ')
         when (parts.getOrNull(0)) {
+            "DOWN" -> {
+                val nx = parts.getOrNull(1)?.toDoubleOrNull() ?: return
+                val ny = parts.getOrNull(2)?.toDoubleOrNull() ?: return
+                sendBridgeInputInline("DOWN ${normToPx(nx, lastScreenWidth)} ${normToPx(ny, lastScreenHeight)}")
+            }
+            "MOVE" -> {
+                val nx = parts.getOrNull(1)?.toDoubleOrNull() ?: return
+                val ny = parts.getOrNull(2)?.toDoubleOrNull() ?: return
+                sendBridgeInputInline("MOVE ${normToPx(nx, lastScreenWidth)} ${normToPx(ny, lastScreenHeight)}")
+            }
+            "UP" -> {
+                val nx = parts.getOrNull(1)?.toDoubleOrNull() ?: return
+                val ny = parts.getOrNull(2)?.toDoubleOrNull() ?: return
+                sendBridgeInputInline("UP ${normToPx(nx, lastScreenWidth)} ${normToPx(ny, lastScreenHeight)}")
+            }
+            "CANCEL" -> {
+                val nx = parts.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+                val ny = parts.getOrNull(2)?.toDoubleOrNull() ?: 0.0
+                sendBridgeInputInline("CANCEL ${normToPx(nx, lastScreenWidth)} ${normToPx(ny, lastScreenHeight)}")
+            }
             "TAP" -> {
                 val nx = parts.getOrNull(1)?.toDoubleOrNull() ?: return
                 val ny = parts.getOrNull(2)?.toDoubleOrNull() ?: return
@@ -926,6 +953,18 @@ class ScreenMirrorManager(
         val x1 = normToPx(normX, lastScreenWidth)
         val y1 = normToPx(normY, lastScreenHeight)
         when (action.lowercase()) {
+            "down" -> {
+                sendBridgeInputInline("DOWN $x1 $y1")
+            }
+            "move" -> {
+                sendBridgeInputInline("MOVE $x1 $y1")
+            }
+            "up" -> {
+                sendBridgeInputInline("UP $x1 $y1")
+            }
+            "cancel" -> {
+                sendBridgeInputInline("CANCEL $x1 $y1")
+            }
             "swipe" -> {
                 val x2 = normToPx(normEndX ?: normX, lastScreenWidth)
                 val y2 = normToPx(normEndY ?: normY, lastScreenHeight)
@@ -988,6 +1027,22 @@ class ScreenMirrorManager(
             }
         }
         enqueueInputCommand("input text $escaped")
+    }
+
+    private fun sendBridgeInputInline(line: String): Boolean {
+        if (!bridgeActive.get()) return false
+        val w = bridgeWriter ?: return false
+        return runCatching {
+            synchronized(inputLock) {
+                w.write(line)
+                w.write("\n")
+                w.flush()
+            }
+            true
+        }.getOrElse {
+            bridgeActive.set(false)
+            false
+        }
     }
 
     private fun sendBridgeInput(line: String): Boolean {

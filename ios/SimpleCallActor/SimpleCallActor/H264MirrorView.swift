@@ -72,6 +72,7 @@ final class H264MirrorDecoder {
         guard !nals.isEmpty else { return }
 
         var avccData = Data()
+        avccData.reserveCapacity(data.count + 16)
         var spsChanged = false
         var ppsChanged = false
         var hasVideoSlice = false
@@ -111,6 +112,8 @@ final class H264MirrorDecoder {
 
         DispatchQueue.main.async { [weak self] in
             guard let layer = self?.displayLayer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             if layer.status == .failed {
                 layer.flush()
             }
@@ -121,17 +124,21 @@ final class H264MirrorDecoder {
                 layer.flush()
                 layer.enqueue(sampleBuffer)
             }
+            CATransaction.commit()
         }
     }
 
     private func makeFormatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {
         var desc: CMVideoFormatDescription?
-        let status = sps.withUnsafeBytes { spsRaw -> OSStatus in
-            guard let spsPtr = spsRaw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return pps.withUnsafeBytes { ppsRaw -> OSStatus in
-                guard let ppsPtr = ppsRaw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+        let spsBytes = [UInt8](sps)
+        let ppsBytes = [UInt8](pps)
+        guard !spsBytes.isEmpty, !ppsBytes.isEmpty else { return nil }
+        let status: OSStatus = spsBytes.withUnsafeBufferPointer { spsBuf in
+            guard let spsPtr = spsBuf.baseAddress else { return OSStatus(-1) }
+            return ppsBytes.withUnsafeBufferPointer { ppsBuf in
+                guard let ppsPtr = ppsBuf.baseAddress else { return OSStatus(-1) }
                 let pointers: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
-                let sizes: [Int] = [sps.count, pps.count]
+                let sizes: [Int] = [spsBytes.count, ppsBytes.count]
                 return pointers.withUnsafeBufferPointer { ptrBuf in
                     guard let ptrBase = ptrBuf.baseAddress else { return OSStatus(-1) }
                     return sizes.withUnsafeBufferPointer { sizeBuf in
@@ -200,12 +207,13 @@ final class H264MirrorDecoder {
 
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
            CFArrayGetCount(attachments) > 0,
-           let rawDict = CFArrayGetValueAtIndex(attachments, 0) {
-            let dict = unsafeBitCast(rawDict, to: CFMutableDictionary.self)
+           let rawDict = CFArrayGetValueAtIndex(attachments, 0),
+           let displayImmediately = kCFBooleanTrue {
+            let dict = Unmanaged<CFMutableDictionary>.fromOpaque(rawDict).takeUnretainedValue()
             CFDictionarySetValue(
                 dict,
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                Unmanaged.passUnretained(displayImmediately).toOpaque()
             )
         }
         return sb

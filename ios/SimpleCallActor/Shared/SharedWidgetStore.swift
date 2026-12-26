@@ -212,6 +212,7 @@ struct SharedControlCommand: Codable, Equatable {
 final class SharedControlCommandBridge {
     static let shared = SharedControlCommandBridge()
     static let darwinNotificationName = "com.trrn.relay.actor.controlCommand"
+    static let stateUpdatedNotificationName = "com.trrn.relay.actor.controlStateUpdated"
 
     private let lock = NSLock()
     private var _handler: ((String, String?) -> Void)?
@@ -236,6 +237,17 @@ final class SharedControlCommandBridge {
         CFNotificationCenterPostNotification(
             center,
             CFNotificationName(darwinNotificationName as CFString),
+            nil,
+            nil,
+            true
+        )
+    }
+
+    static func postDarwinStateUpdatedSignal() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterPostNotification(
+            center,
+            CFNotificationName(stateUpdatedNotificationName as CFString),
             nil,
             nil,
             true
@@ -270,6 +282,8 @@ enum SharedWidgetStore {
         return decoded
     }
 
+    private static let pendingCommandTtlMs: Int64 = 180_000
+
     static func saveControlState(_ snapshot: WidgetControlSnapshot, reloadWidgets: Bool = true) {
         if let data = try? JSONEncoder().encode(snapshot) {
             defaults.set(data, forKey: controlSnapshotKey)
@@ -285,6 +299,7 @@ enum SharedWidgetStore {
             #endif
         }
         #endif
+        SharedControlCommandBridge.postDarwinStateUpdatedSignal()
     }
 
     static func loadControlState() -> WidgetControlSnapshot {
@@ -298,8 +313,8 @@ enum SharedWidgetStore {
     static func enqueueControlCommand(action: String, value: String?) {
         var queue = loadPendingCommands()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        // Keep only recent commands (< 25s) and coalesce identical actions
-        queue = queue.filter { nowMs - $0.createdAtMs < 25_000 && $0.action != action }
+        // Keep recent commands (3 minutes) and coalesce identical actions so taps survive brief disconnects
+        queue = queue.filter { nowMs - $0.createdAtMs < pendingCommandTtlMs && $0.action != action }
         queue.append(SharedControlCommand(id: UUID().uuidString, action: action, value: value, createdAtMs: nowMs))
         if let data = try? JSONEncoder().encode(queue) {
             defaults.set(data, forKey: pendingCommandKey)
@@ -318,13 +333,18 @@ enum SharedWidgetStore {
         return decoded
     }
 
+    static func peekPendingCommands() -> [SharedControlCommand] {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        return loadPendingCommands().filter { nowMs - $0.createdAtMs < pendingCommandTtlMs }
+    }
+
     static func consumePendingCommands() -> [SharedControlCommand] {
         let items = loadPendingCommands()
         if !items.isEmpty {
             defaults.removeObject(forKey: pendingCommandKey)
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        return items.filter { nowMs - $0.createdAtMs < 25_000 }
+        return items.filter { nowMs - $0.createdAtMs < pendingCommandTtlMs }
     }
 }
 
